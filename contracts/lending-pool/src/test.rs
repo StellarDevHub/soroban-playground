@@ -151,6 +151,44 @@ fn test_pool_stats() {
     assert_eq!(stats.bad_debt, 0);
 }
 
+#[test]
+fn test_aggregate_deposit_and_borrow_accounting_after_mutations() {
+    let (env, client, _) = setup();
+    let users = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let deposits = [1_000_i128, 2_000, 3_000];
+
+    for (index, (user, amount)) in users.iter().zip(deposits).enumerate() {
+        client.deposit(user, &amount);
+        let total_deposited: i128 = users[..=index]
+            .iter()
+            .map(|user| client.get_user_position(user).deposited)
+            .sum();
+        assert_eq!(client.get_stats().total_deposited, total_deposited);
+    }
+
+    for (index, (user, amount)) in users.iter().zip(deposits).enumerate() {
+        client.borrow(user, &(amount * 8 / 10));
+        let total_borrowed: i128 = users[..=index]
+            .iter()
+            .map(|user| client.get_user_position(user).borrowed)
+            .sum();
+        assert_eq!(client.get_stats().total_borrowed, total_borrowed);
+    }
+
+    for (user, amount) in users.iter().zip([100_i128, 200, 300]) {
+        client.repay(user, &amount);
+        let total_borrowed: i128 = users
+            .iter()
+            .map(|user| client.get_user_position(user).borrowed)
+            .sum();
+        assert_eq!(client.get_stats().total_borrowed, total_borrowed);
+    }
+}
+
 // ── Two-Phase Collateralized Debt Auction Tests ───────────────────────────────
 
 #[test]

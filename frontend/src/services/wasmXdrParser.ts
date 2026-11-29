@@ -2,22 +2,79 @@ import { xdr, cereal, contract, scValToNative } from '@stellar/stellar-sdk';
 import type { DecodedStorageValue } from '@/types/storageBrowser';
 
 export interface XdrSpecEntry {
-  kind: 'function' | 'udtStruct' | 'udtEnum' | 'udtUnion';
+  kind: 'function' | 'udtStruct' | 'udtEnum' | 'udtUnion' | 'udtErrorEnum' | 'event' | 'unsupported';
   name: string;
-  inputs?: { name: string; type: XdrTypeSpec; doc?: string }[];
+  inputs?: { name: string; type: XdrTypeSpec; doc?: string; location?: string }[];
   outputs?: XdrTypeSpec[];
   doc?: string;
   fields?: { name: string; type: XdrTypeSpec; doc?: string }[];
   cases?: { name: string; value?: number; type?: XdrTypeSpec; doc?: string }[];
+  prefix?: string;
 }
 
 export type XdrTypeSpec =
-  | { type: 'u32' | 'i32' | 'u64' | 'i64' | 'u128' | 'i128' | 'bool' | 'address' | 'string' | 'bytes' | 'symbol' | 'void' }
+  | {
+      type:
+        | 'u32'
+        | 'i32'
+        | 'u64'
+        | 'i64'
+        | 'u128'
+        | 'i128'
+        | 'u256'
+        | 'i256'
+        | 'bool'
+        | 'address'
+        | 'string'
+        | 'bytes'
+        | 'symbol'
+        | 'void'
+        | 'error'
+        | 'timepoint'
+        | 'duration';
+    }
+  | { type: 'bytesN'; length: number }
   | { type: 'vec'; element: XdrTypeSpec }
   | { type: 'option'; value: XdrTypeSpec }
+  | { type: 'result'; ok: XdrTypeSpec; error: XdrTypeSpec }
   | { type: 'tuple'; elements: XdrTypeSpec[] }
   | { type: 'map'; key: XdrTypeSpec; value: XdrTypeSpec }
   | { type: 'udt'; name: string };
+
+export interface XdrJsonSchema {
+  $schema?: string;
+  $ref?: string;
+  title?: string;
+  description?: string;
+  type?: string;
+  format?: string;
+  pattern?: string;
+  contentEncoding?: string;
+  'x-byte-length'?: number;
+  const?: string | number;
+  enum?: Array<string | number>;
+  properties?: Record<string, XdrJsonSchema>;
+  required?: string[];
+  items?: XdrJsonSchema | boolean;
+  prefixItems?: XdrJsonSchema[];
+  additionalProperties?: boolean | XdrJsonSchema;
+  anyOf?: XdrJsonSchema[];
+  oneOf?: XdrJsonSchema[];
+  $defs?: Record<string, XdrJsonSchema>;
+}
+
+function readXdrAccessor<T>(value: object, accessor: string): T {
+  const method = Reflect.get(value, accessor);
+  if (typeof method !== 'function') {
+    throw new Error(`XDR accessor ${accessor} is not available`);
+  }
+  return Reflect.apply(method, value, []) as T;
+}
+
+function readOptionalXdrAccessor<T>(value: object, accessor: string): T | undefined {
+  const method = Reflect.get(value, accessor);
+  return typeof method === 'function' ? Reflect.apply(method, value, []) as T : undefined;
+}
 
 /**
  * Reads an unsigned LEB128 integer from a byte array.
@@ -96,6 +153,10 @@ export function specTypeDefToTypeSpec(typeDef: xdr.ScSpecTypeDef): XdrTypeSpec {
       return { type: 'u128' };
     case 'scSpecTypeI128':
       return { type: 'i128' };
+    case 'scSpecTypeU256':
+      return { type: 'u256' };
+    case 'scSpecTypeI256':
+      return { type: 'i256' };
     case 'scSpecTypeAddress':
       return { type: 'address' };
     case 'scSpecTypeString':
@@ -103,14 +164,34 @@ export function specTypeDefToTypeSpec(typeDef: xdr.ScSpecTypeDef): XdrTypeSpec {
     case 'scSpecTypeSymbol':
       return { type: 'symbol' };
     case 'scSpecTypeBytes':
-    case 'scSpecTypeBytesN':
       return { type: 'bytes' };
+    case 'scSpecTypeBytesN': {
+      const bytesN = readXdrAccessor<{ n: () => number }>(typeDef, 'bytesN');
+      return { type: 'bytesN', length: bytesN.n() };
+    }
     case 'scSpecTypeVoid':
       return { type: 'void' };
+    case 'scSpecTypeError':
+      return { type: 'error' };
+    case 'scSpecTypeTimepoint':
+      return { type: 'timepoint' };
+    case 'scSpecTypeDuration':
+      return { type: 'duration' };
     case 'scSpecTypeVec':
       return { type: 'vec', element: specTypeDefToTypeSpec(typeDef.vec().elementType()) };
     case 'scSpecTypeOption':
       return { type: 'option', value: specTypeDefToTypeSpec(typeDef.option().valueType()) };
+    case 'scSpecTypeResult': {
+      const result = readXdrAccessor<{
+        okType: () => xdr.ScSpecTypeDef;
+        errorType: () => xdr.ScSpecTypeDef;
+      }>(typeDef, 'result');
+      return {
+        type: 'result',
+        ok: specTypeDefToTypeSpec(result.okType()),
+        error: specTypeDefToTypeSpec(result.errorType())
+      };
+    }
     case 'scSpecTypeTuple':
       return {
         type: 'tuple',
@@ -125,7 +206,7 @@ export function specTypeDefToTypeSpec(typeDef: xdr.ScSpecTypeDef): XdrTypeSpec {
     case 'scSpecTypeUdt':
       return { type: 'udt', name: typeDef.udt().name().toString() };
     default:
-      return { type: 'string' };
+      throw new Error(`Unsupported Soroban spec type: ${typeDef.switch().name}`);
   }
 }
 
@@ -194,15 +275,204 @@ export function convertScSpecEntry(entry: xdr.ScSpecEntry): XdrSpecEntry {
         }
         return {
           name: c.tupleCase().name().toString(),
+          type: specTypeDefToTypeSpec(c.tupleCase().type()),
           doc: c.tupleCase().doc().toString()
         };
       })
     };
   }
 
+  if (kind === 'scSpecEntryUdtErrorEnumV0') {
+    const errorEnum = readXdrAccessor<{
+      name: () => { toString: () => string };
+      doc: () => { toString: () => string };
+      cases: () => Array<{
+        name: () => { toString: () => string };
+        value: () => number;
+        doc: () => { toString: () => string };
+      }>;
+    }>(entry, 'udtErrorEnumV0');
+    return {
+      kind: 'udtErrorEnum',
+      name: errorEnum.name().toString(),
+      doc: errorEnum.doc().toString(),
+      cases: errorEnum.cases().map((errorCase) => ({
+        name: errorCase.name().toString(),
+        value: errorCase.value(),
+        doc: errorCase.doc().toString()
+      }))
+    };
+  }
+
+  if (kind === 'scSpecEntryEventV0') {
+    const event = readXdrAccessor<{
+      name: () => { toString: () => string };
+      prefix: () => { toString: () => string };
+      doc: () => { toString: () => string };
+      params: () => Array<{
+        name: () => { toString: () => string };
+        type: () => xdr.ScSpecTypeDef;
+        doc: () => { toString: () => string };
+        location?: () => { name: string };
+      }>;
+    }>(entry, 'eventV0');
+    return {
+      kind: 'event',
+      name: event.name().toString(),
+      prefix: event.prefix().toString(),
+      doc: event.doc().toString(),
+      inputs: event.params().map((param) => {
+        const location = readOptionalXdrAccessor<{ name: string }>(param, 'location')?.name;
+        return {
+          name: param.name().toString(),
+          type: specTypeDefToTypeSpec(param.type()),
+          doc: param.doc().toString(),
+          ...(location ? { location } : {})
+        };
+      })
+    };
+  }
+
   return {
-    kind: 'function',
-    name: 'unknown'
+    kind: 'unsupported',
+    name: kind
+  };
+}
+
+function schemaForType(typeSpec: XdrTypeSpec, knownTypes: Set<string> = new Set()): XdrJsonSchema {
+  switch (typeSpec.type) {
+    case 'bool':
+      return { type: 'boolean' };
+    case 'u32':
+    case 'i32':
+      return { type: 'integer', format: typeSpec.type };
+    case 'u64':
+    case 'i64':
+    case 'u128':
+    case 'i128':
+    case 'u256':
+    case 'i256':
+      return {
+        type: 'string',
+        format: typeSpec.type,
+        pattern: typeSpec.type.startsWith('u') ? '^[0-9]+$' : '^-?[0-9]+$'
+      };
+    case 'address':
+    case 'string':
+    case 'symbol':
+    case 'timepoint':
+    case 'duration':
+      return { type: 'string', format: typeSpec.type };
+    case 'bytes':
+      return { type: 'string', contentEncoding: 'base64' };
+    case 'bytesN':
+      return { type: 'string', contentEncoding: 'base64', 'x-byte-length': typeSpec.length };
+    case 'error':
+      return { type: 'integer' };
+    case 'void':
+      return { type: 'null' };
+    case 'vec':
+      return { type: 'array', items: schemaForType(typeSpec.element, knownTypes) };
+    case 'option':
+      return { anyOf: [schemaForType(typeSpec.value, knownTypes), { type: 'null' }] };
+    case 'result':
+      return {
+        oneOf: [
+          { type: 'object', properties: { ok: schemaForType(typeSpec.ok, knownTypes) }, required: ['ok'], additionalProperties: false },
+          { type: 'object', properties: { error: schemaForType(typeSpec.error, knownTypes) }, required: ['error'], additionalProperties: false }
+        ]
+      };
+    case 'tuple':
+      return {
+        type: 'array',
+        prefixItems: typeSpec.elements.map((element) => schemaForType(element, knownTypes)),
+        items: false
+      };
+    case 'map':
+      return { type: 'object', additionalProperties: schemaForType(typeSpec.value, knownTypes) };
+    case 'udt':
+      return knownTypes.has(typeSpec.name)
+        ? { $ref: `#/$defs/${typeSpec.name.replace(/~/g, '~0').replace(/\//g, '~1')}` }
+        : { type: 'object', title: typeSpec.name, additionalProperties: true };
+  }
+}
+
+function schemaForEntry(entry: XdrSpecEntry, knownTypes: Set<string>): XdrJsonSchema {
+  const schema: XdrJsonSchema = { title: entry.name };
+  if (entry.doc) schema.description = entry.doc;
+
+  switch (entry.kind) {
+    case 'udtStruct':
+      schema.type = 'object';
+      schema.properties = Object.fromEntries(
+        (entry.fields ?? []).map((field) => [field.name, schemaForType(field.type, knownTypes)])
+      );
+      schema.required = (entry.fields ?? []).map((field) => field.name);
+      schema.additionalProperties = false;
+      return schema;
+    case 'udtEnum':
+      schema.type = 'integer';
+      schema.enum = (entry.cases ?? []).flatMap((item) => item.value === undefined ? [] : [item.value]);
+      return schema;
+    case 'udtErrorEnum':
+      schema.type = 'integer';
+      schema.enum = (entry.cases ?? []).flatMap((item) => item.value === undefined ? [] : [item.value]);
+      return schema;
+    case 'udtUnion':
+      schema.oneOf = (entry.cases ?? []).map((item) => ({
+        type: 'object',
+        properties: {
+          tag: { const: item.name },
+          ...(item.type ? { value: schemaForType(item.type, knownTypes) } : {})
+        },
+        required: item.type ? ['tag', 'value'] : ['tag'],
+        additionalProperties: false
+      }));
+      return schema;
+    case 'event':
+    case 'function':
+      schema.type = 'object';
+      schema.properties = Object.fromEntries(
+        (entry.inputs ?? []).map((input) => [input.name, schemaForType(input.type, knownTypes)])
+      );
+      schema.required = (entry.inputs ?? []).map((input) => input.name);
+      schema.additionalProperties = false;
+      return schema;
+    case 'unsupported':
+      schema.type = 'object';
+      schema.additionalProperties = true;
+      return schema;
+  }
+}
+
+function addTypeDefinitions(schema: XdrJsonSchema, entries: XdrSpecEntry[]): XdrJsonSchema {
+  const knownTypes = new Set(entries.filter((entry) => entry.kind.startsWith('udt')).map((entry) => entry.name));
+  const definitions = Object.fromEntries(
+    entries
+      .filter((entry) => entry.kind.startsWith('udt'))
+      .map((entry) => [entry.name, schemaForEntry(entry, knownTypes)])
+  );
+  return Object.keys(definitions).length > 0 ? { ...schema, $defs: definitions } : schema;
+}
+
+/**
+ * Converts an ABI type into a JSON Schema, resolving custom types when available.
+ */
+export function xdrTypeSpecToJsonSchema(typeSpec: XdrTypeSpec, specEntries: XdrSpecEntry[] = []): XdrJsonSchema {
+  const knownTypes = new Set(specEntries.filter((entry) => entry.kind.startsWith('udt')).map((entry) => entry.name));
+  const typeSchema = schemaForType(typeSpec, knownTypes);
+  return { $schema: 'https://json-schema.org/draft/2020-12/schema', ...addTypeDefinitions(typeSchema, specEntries) };
+}
+
+/**
+ * Converts an ABI entry into a JSON Schema, including definitions for custom types.
+ */
+export function specEntryToJsonSchema(entry: XdrSpecEntry, specEntries: XdrSpecEntry[] = []): XdrJsonSchema {
+  const entries = [...specEntries, entry];
+  const knownTypes = new Set(entries.filter((item) => item.kind.startsWith('udt')).map((item) => item.name));
+  return {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    ...addTypeDefinitions(schemaForEntry(entry, knownTypes), entries)
   };
 }
 
@@ -219,6 +489,7 @@ export function parseScSpecEntriesFromBuffer(buffer: Uint8Array | Buffer): xdr.S
     }
   } catch (err) {
     console.warn('Failed streaming ScSpecEntries from buffer:', err);
+    return [];
   }
   return entries;
 }
@@ -231,11 +502,10 @@ export function parseWasmContractSpec(wasmBuffer: Buffer | Uint8Array): XdrSpecE
     const customSections = extractWasmCustomSections(wasmBuffer);
     const contractSpecBytes = customSections.get('contractspecv0');
 
-    if (contractSpecBytes && contractSpecBytes.length > 0) {
+    if (contractSpecBytes) {
+      if (contractSpecBytes.length === 0) return [];
       const rawEntries = parseScSpecEntriesFromBuffer(contractSpecBytes);
-      if (rawEntries.length > 0) {
-        return rawEntries.map(convertScSpecEntry);
-      }
+      return rawEntries.map(convertScSpecEntry);
     }
 
     // Default fallback specs for preview/development when WASM has no embedded spec

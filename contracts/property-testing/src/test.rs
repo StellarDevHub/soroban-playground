@@ -394,3 +394,36 @@ fn test_invariant_checker_empty() {
 
     assert!(checker.check_all().is_ok());
 }
+
+#[test]
+fn test_value_conservation_across_randomized_transfers() {
+    let env = Env::default();
+    let mut generator = FuzzGenerator::new(&env, 0xC0FFEE);
+    let mut balances = [100_000_u128; 4];
+    let total_supply: u128 = balances.iter().sum();
+
+    for _ in 0..10_000 {
+        let from = generator.gen_u64_range(0, 3) as usize;
+        let to = generator.gen_u64_range(0, 3) as usize;
+        if from == to {
+            continue;
+        }
+
+        let amount = generator.gen_u64_range(0, balances[from] as u64) as u128;
+        balances[from] -= amount;
+        balances[to] += amount;
+
+        assert!(is_value_conserved(
+            total_supply,
+            &balances[..2],
+            &balances[2..]
+        ));
+    }
+
+    assert!(!is_value_conserved(
+        total_supply + 1,
+        &balances[..2],
+        &balances[2..]
+    ));
+    assert!(!is_value_conserved(u128::MAX, &[u128::MAX], &[1]));
+}

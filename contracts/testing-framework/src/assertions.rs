@@ -34,6 +34,36 @@ pub fn assert_near(actual: i128, expected: i128, tolerance: i128, msg: &str) {
     }
 }
 
+/// Asserts that user and pool balances account for the entire supply.
+///
+/// # Panics
+///
+/// Panics if a balance is negative, summation overflows, or the totals differ.
+pub fn assert_value_conserved(
+    total_supply: i128,
+    user_balances: &[i128],
+    pool_balances: &[i128],
+    msg: &str,
+) {
+    assert!(total_supply >= 0, "{msg}: total supply is negative");
+    let accounted_supply = user_balances
+        .iter()
+        .chain(pool_balances)
+        .try_fold(0_i128, |total, balance| {
+            if *balance < 0 {
+                None
+            } else {
+                total.checked_add(*balance)
+            }
+        })
+        .unwrap_or_else(|| panic!("{msg}: negative balance or balance sum overflow"));
+
+    assert_eq!(
+        total_supply, accounted_supply,
+        "{msg}: accounted balances differ from total supply"
+    );
+}
+
 /// Asserts that an event with the given `topic` was emitted by `env`.
 ///
 /// This searches through all events recorded in `env` and checks whether

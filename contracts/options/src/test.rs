@@ -119,6 +119,41 @@ fn test_buy_option() {
 }
 
 #[test]
+fn test_premium_and_exercise_preserve_aggregate_margin() {
+    let (env, _admin, writer, client) = setup();
+    client.deposit_margin(&writer, &1_000_000);
+    assert_eq!(
+        client.get_total_margin(),
+        client.get_margin_balance(&writer)
+    );
+    client.withdraw_margin(&writer, &1_000_000);
+    assert_eq!(
+        client.get_total_margin(),
+        client.get_margin_balance(&writer)
+    );
+
+    let id = write_call_option(&env, &client, &writer);
+    let buyer = Address::generate(&env);
+    let margin_before_premium = client.get_margin_balance(&writer);
+    assert_eq!(client.get_total_margin(), margin_before_premium);
+
+    client.buy_option(&buyer, &id);
+    assert_eq!(
+        client.get_total_margin(),
+        client.get_margin_balance(&writer)
+    );
+
+    let option = client.get_option(&id);
+    env.ledger().with_mut(|l| l.timestamp = option.expiry);
+    client.exercise(&buyer, &id, 110_000_000);
+
+    assert_eq!(
+        client.get_total_margin(),
+        client.get_margin_balance(&writer)
+    );
+}
+
+#[test]
 fn test_exercise_itm_call() {
     let (env, _admin, writer, client) = setup();
     let id = write_call_option(&env, &client, &writer);

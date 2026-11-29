@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
-import { XdrTypeSpec, XdrSpecEntry } from '../services/wasmXdrParser';
+import { xdrTypeSpecToJsonSchema } from '../services/wasmXdrParser';
+import type { XdrTypeSpec, XdrSpecEntry } from '../services/wasmXdrParser';
 
 interface DynamicXdrFormProps {
   spec: XdrSpecEntry;
+  specEntries?: XdrSpecEntry[];
   onSubmit: (args: Record<string, any>) => void;
 }
 
-export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, onSubmit }) => {
+export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, specEntries = [], onSubmit }) => {
   const [formData, setFormData] = useState<Record<string, any>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -42,7 +44,8 @@ export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, onSubmit }
           <div className="space-y-1">
             <label className="block text-xs font-medium text-slate-400">{name} ({typeSpec.type})</label>
             <input
-              type="number"
+              type="text"
+              inputMode={typeSpec.type.startsWith('u') ? 'numeric' : 'decimal'}
               value={formData[path] ?? ''}
               onChange={(e) => handleFieldChange(path, e.target.value)}
               className="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
@@ -51,9 +54,16 @@ export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, onSubmit }
           </div>
         );
 
+      case 'u256':
+      case 'i256':
+      case 'error':
+      case 'timepoint':
+      case 'duration':
       case 'address':
       case 'string':
       case 'symbol':
+      case 'bytes':
+      case 'bytesN':
         return (
           <div className="space-y-1">
             <label className="block text-xs font-medium text-slate-400">{name} ({typeSpec.type})</label>
@@ -66,6 +76,33 @@ export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, onSubmit }
             />
           </div>
         );
+
+      case 'udt':
+      case 'map':
+      case 'option':
+      case 'result': {
+        const schema = xdrTypeSpecToJsonSchema(typeSpec, specEntries);
+        return (
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-slate-400">{name} ({typeSpec.type})</label>
+            <textarea
+              value={formData[path] ?? ''}
+              onChange={(e) => handleFieldChange(path, e.target.value)}
+              aria-invalid={Boolean(errors[path])}
+              rows={4}
+              className="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white font-mono focus:outline-none focus:border-indigo-500"
+              placeholder="Enter a JSON value"
+            />
+            {errors[path] && <p className="text-xs text-red-400">{errors[path]}</p>}
+            <details className="text-xs text-slate-400">
+              <summary className="cursor-pointer">JSON Schema</summary>
+              <pre className="mt-2 overflow-auto rounded bg-slate-950 p-2 text-slate-300">
+                {JSON.stringify(schema, null, 2)}
+              </pre>
+            </details>
+          </div>
+        );
+      }
 
       case 'vec':
         return (
@@ -123,7 +160,25 @@ export const DynamicXdrForm: React.FC<DynamicXdrFormProps> = ({ spec, onSubmit }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSubmit(formData);
+    const parsedFormData = { ...formData };
+    const nextErrors: Record<string, string> = {};
+
+    spec.inputs?.forEach((input) => {
+      if (
+        ['udt', 'map', 'option', 'result'].includes(input.type.type) &&
+        typeof parsedFormData[input.name] === 'string' &&
+        parsedFormData[input.name].trim() !== ''
+      ) {
+        try {
+          parsedFormData[input.name] = JSON.parse(parsedFormData[input.name]);
+        } catch {
+          nextErrors[input.name] = 'Enter a valid JSON value.';
+        }
+      }
+    });
+
+    setErrors(nextErrors);
+    if (Object.keys(nextErrors).length === 0) onSubmit(parsedFormData);
   };
 
   return (

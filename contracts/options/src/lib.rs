@@ -132,12 +132,18 @@ impl OptionsContract {
             status: OptionStatus::Active,
             settlement_price: 0,
         };
+        let new_writer_margin = get_margin(&env, &writer)
+            .checked_add(margin)
+            .ok_or(Error::Overflow)?;
+        let new_total_margin = get_total_margin(&env)
+            .checked_add(margin)
+            .ok_or(Error::Overflow)?;
         set_option(&env, &opt);
         set_option_count(&env, id + 1);
 
         // Record margin.
-        set_margin(&env, &writer, get_margin(&env, &writer) + margin);
-        set_total_margin(&env, get_total_margin(&env) + margin);
+        set_margin(&env, &writer, new_writer_margin);
+        set_total_margin(&env, new_total_margin);
 
         env.events().publish(
             (symbol_short!("opt_writ"),),
@@ -169,11 +175,14 @@ impl OptionsContract {
 
         opt.holder = Some(buyer.clone());
         // Premium is credited to writer's margin.
-        set_margin(
-            &env,
-            &opt.writer,
-            get_margin(&env, &opt.writer) + opt.premium,
-        );
+        let new_margin = get_margin(&env, &opt.writer)
+            .checked_add(opt.premium)
+            .ok_or(Error::Overflow)?;
+        let new_total_margin = get_total_margin(&env)
+            .checked_add(opt.premium)
+            .ok_or(Error::Overflow)?;
+        set_margin(&env, &opt.writer, new_margin);
+        set_total_margin(&env, new_total_margin);
         set_option(&env, &opt);
 
         env.events()
@@ -222,8 +231,11 @@ impl OptionsContract {
         // Deduct from writer margin.
         let writer_margin = get_margin(&env, &opt.writer);
         let actual_payout = payout.min(writer_margin); // Capped at available margin.
+        let new_total_margin = get_total_margin(&env)
+            .checked_sub(actual_payout)
+            .ok_or(Error::Overflow)?;
         set_margin(&env, &opt.writer, writer_margin - actual_payout);
-        set_total_margin(&env, (get_total_margin(&env) - actual_payout).max(0));
+        set_total_margin(&env, new_total_margin);
 
         opt.status = OptionStatus::Exercised;
         opt.settlement_price = settlement_price;
@@ -271,9 +283,14 @@ impl OptionsContract {
         if amount <= 0 {
             return Err(Error::ZeroAmount);
         }
-        let new_margin = get_margin(&env, &writer) + amount;
+        let new_margin = get_margin(&env, &writer)
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        let new_total_margin = get_total_margin(&env)
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
         set_margin(&env, &writer, new_margin);
-        set_total_margin(&env, get_total_margin(&env) + amount);
+        set_total_margin(&env, new_total_margin);
         Ok(new_margin)
     }
 
@@ -289,8 +306,11 @@ impl OptionsContract {
             return Err(Error::InsufficientMargin);
         }
         let new_margin = current - amount;
+        let new_total_margin = get_total_margin(&env)
+            .checked_sub(amount)
+            .ok_or(Error::Overflow)?;
         set_margin(&env, &writer, new_margin);
-        set_total_margin(&env, (get_total_margin(&env) - amount).max(0));
+        set_total_margin(&env, new_total_margin);
         Ok(new_margin)
     }
 

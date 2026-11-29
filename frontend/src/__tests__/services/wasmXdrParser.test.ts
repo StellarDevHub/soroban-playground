@@ -5,6 +5,8 @@ import {
   extractWasmCustomSections,
   convertScSpecEntry,
   specTypeDefToTypeSpec,
+  specEntryToJsonSchema,
+  xdrTypeSpecToJsonSchema,
   type XdrSpecEntry,
 } from "../../services/wasmXdrParser";
 
@@ -212,6 +214,129 @@ describe("wasmXdrParser - ABI Decoding", () => {
       const sections = extractWasmCustomSections(wasm);
       expect(sections.has("test_sec")).toBe(true);
       expect(sections.get("test_sec")).toEqual(new Uint8Array(sectionData));
+    });
+  });
+
+  describe("Spec version compatibility", () => {
+    const mockTypeDef = (name: string, accessors: Record<string, () => unknown> = {}) =>
+      ({
+        switch: () => ({ name }),
+        ...accessors,
+      }) as unknown as xdr.ScSpecTypeDef;
+
+    it("preserves newer scalar and result type definitions", () => {
+      const u32 = mockTypeDef("scSpecTypeU32");
+      const error = mockTypeDef("scSpecTypeError");
+      const result = mockTypeDef("scSpecTypeResult", {
+        result: () => ({
+          okType: () => u32,
+          errorType: () => error,
+        }),
+      });
+
+      expect(specTypeDefToTypeSpec(mockTypeDef("scSpecTypeU256"))).toEqual({ type: "u256" });
+      expect(specTypeDefToTypeSpec(mockTypeDef("scSpecTypeTimepoint"))).toEqual({ type: "timepoint" });
+      expect(
+        specTypeDefToTypeSpec(
+          mockTypeDef("scSpecTypeBytesN", { bytesN: () => ({ n: () => 32 }) }),
+        ),
+      ).toEqual({ type: "bytesN", length: 32 });
+      expect(specTypeDefToTypeSpec(result)).toEqual({
+        type: "result",
+        ok: { type: "u32" },
+        error: { type: "error" },
+      });
+      expect(() => specTypeDefToTypeSpec(mockTypeDef("scSpecTypeFutureVariant"))).toThrow(
+        "Unsupported Soroban spec type: scSpecTypeFutureVariant",
+      );
+    });
+
+    it("converts user-defined error enums and event entries", () => {
+      const errorEnum = {
+        switch: () => ({ name: "scSpecEntryUdtErrorEnumV0" }),
+        udtErrorEnumV0: () => ({
+          name: () => "ContractError",
+          doc: () => "Contract failure codes",
+          cases: () => [
+            { name: () => "Unauthorized", value: () => 1, doc: () => "Caller is not authorized" },
+          ],
+        }),
+      } as unknown as xdr.ScSpecEntry;
+      const event = {
+        switch: () => ({ name: "scSpecEntryEventV0" }),
+        eventV0: () => ({
+          name: () => "Transfer",
+          prefix: () => "token",
+          doc: () => "Token transfer",
+          params: () => [
+            {
+              name: () => "amount",
+              type: () => mockTypeDef("scSpecTypeU32"),
+              doc: () => "Transferred amount",
+            },
+          ],
+        }),
+      } as unknown as xdr.ScSpecEntry;
+
+      expect(convertScSpecEntry(errorEnum)).toMatchObject({
+        kind: "udtErrorEnum",
+        name: "ContractError",
+        cases: [{ name: "Unauthorized", value: 1 }],
+      });
+      expect(convertScSpecEntry(event)).toMatchObject({
+        kind: "event",
+        name: "Transfer",
+        prefix: "token",
+        inputs: [{ name: "amount", type: { type: "u32" } }],
+      });
+    });
+
+    it("does not misrepresent unknown spec entries as functions", () => {
+      const entry = {
+        switch: () => ({ name: "scSpecEntryFutureVariantV0" }),
+      } as unknown as xdr.ScSpecEntry;
+
+      expect(convertScSpecEntry(entry)).toEqual({
+        kind: "unsupported",
+        name: "scSpecEntryFutureVariantV0",
+      });
+    });
+  });
+
+  describe("JSON Schema generation", () => {
+    it("generates schemas for structs, enums, errors, and nested custom types", () => {
+      const state: XdrSpecEntry = {
+        kind: "udtEnum",
+        name: "State",
+        cases: [{ name: "Active", value: 1 }, { name: "Paused", value: 2 }],
+      };
+      const failure: XdrSpecEntry = {
+        kind: "udtErrorEnum",
+        name: "Failure",
+        cases: [{ name: "Denied", value: 7 }],
+      };
+      const record: XdrSpecEntry = {
+        kind: "udtStruct",
+        name: "Record",
+        fields: [
+          { name: "state", type: { type: "udt", name: "State" } },
+          { name: "failure", type: { type: "udt", name: "Failure" } },
+        ],
+      };
+      const schema = specEntryToJsonSchema(record, [state, failure]);
+
+      expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+      expect(schema.properties?.state).toEqual({ $ref: "#/$defs/State" });
+      expect(schema.$defs?.State.enum).toEqual([1, 2]);
+      expect(schema.$defs?.Failure.enum).toEqual([7]);
+    });
+
+    it("provides an object schema for an unknown custom type", () => {
+      expect(xdrTypeSpecToJsonSchema({ type: "udt", name: "UnpublishedType" })).toMatchObject({
+        type: "object",
+        title: "UnpublishedType",
+        additionalProperties: true,
+      });
     });
   });
 });
