@@ -41,7 +41,9 @@ export function signPersistedQuery(
 }
 
 function validateRegistrationSignature(query, signature) {
-  if (!process.env.PERSISTED_QUERY_SECRET) return true;
+  if (!process.env.PERSISTED_QUERY_SECRET) {
+    return process.env.NODE_ENV !== 'production';
+  }
   if (!signature) return false;
 
   const expected = signPersistedQuery(query);
@@ -86,15 +88,36 @@ export async function loadPersistedQuery(hash) {
   return redisService.get(getPersistedQueryKey(normalized));
 }
 
-export function createPersistedQueryMiddleware() {
+export function createPersistedQueryMiddleware({
+  requirePersistedQueries = process.env.NODE_ENV === 'production',
+} = {}) {
   return async function persistedQueryMiddleware(req, res, next) {
-    if (req.method !== 'POST') return next();
+    if (req.method !== 'POST') {
+      if (requirePersistedQueries && req.method === 'GET' && req.query?.query) {
+        return res.status(400).json({
+          errors: [
+            {
+              message: 'Persisted queries are required.',
+              extensions: { code: 'PERSISTED_QUERY_REQUIRED' },
+            },
+          ],
+        });
+      }
+      return next();
+    }
 
     const hash = getPersistedQueryHash(req.body);
-    if (!hash) return next();
-
-    if (req.body?.query) {
-      return next();
+    if (!requirePersistedQueries && req.body?.query) return next();
+    if (!hash) {
+      if (!requirePersistedQueries) return next();
+      return res.status(400).json({
+        errors: [
+          {
+            message: 'Persisted queries are required.',
+            extensions: { code: 'PERSISTED_QUERY_REQUIRED' },
+          },
+        ],
+      });
     }
 
     try {
