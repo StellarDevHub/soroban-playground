@@ -44,6 +44,7 @@ Free functions for common test patterns:
 - `assert_event_emitted` — check that an event was fired
 - `assert_auth_required` — assert that a call was rejected
 - `assert_panics` — assert that a closure panics with a given message
+- `assert_value_conserved` — assert total supply equals user balances plus pool balances
 
 ### FuzzTester
 

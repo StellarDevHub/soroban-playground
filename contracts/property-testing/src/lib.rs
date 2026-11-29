@@ -13,6 +13,21 @@ pub struct PropertyTestResult {
     pub failures: Vec<String>,
 }
 
+/// Checks that tracked user and pool balances account for the full supply.
+///
+/// Overflow is treated as a failed invariant rather than wrapping around.
+pub fn is_value_conserved(
+    total_supply: u128,
+    user_balances: &[u128],
+    pool_balances: &[u128],
+) -> bool {
+    user_balances
+        .iter()
+        .chain(pool_balances)
+        .try_fold(0u128, |total, balance| total.checked_add(*balance))
+        == Some(total_supply)
+}
+
 /// PropertyTester - executes property tests with multiple inputs
 pub struct PropertyTester<'a> {
     env: &'a Env,

@@ -959,7 +959,7 @@ mod test {
         Address, Env, String,
     };
 
-    fn setup_env() -> (Env, Address, Address, Address) {
+    fn setup_env() -> (Env, Address, Address, Address, Address) {
         let mut env = Env::default();
         env.set_config(soroban_sdk::testutils::EnvTestConfig {
             capture_snapshot_at_drop: false,
@@ -983,12 +983,12 @@ mod test {
         let col_client = StellarAssetClient::new(&env, &col_addr);
         col_client.mint(&staker, &10_000_000_000); // 1,000 units (7 dp)
 
-        (env, contract_id, admin, staker)
+        (env, contract_id, admin, staker, col_addr)
     }
 
     #[test]
     fn test_initialize_and_register_asset() {
-        let (env, contract_id, admin, _staker) = setup_env();
+        let (env, contract_id, admin, _staker, _) = setup_env();
         let client = SyntheticAssetsClient::new(&env, &contract_id);
 
         let oracle = Address::generate(&env);
@@ -1000,7 +1000,7 @@ mod test {
 
     #[test]
     fn test_update_and_get_price() {
-        let (env, contract_id, admin, _staker) = setup_env();
+        let (env, contract_id, admin, _staker, _) = setup_env();
         let client = SyntheticAssetsClient::new(&env, &contract_id);
 
         let oracle = Address::generate(&env);
@@ -1013,7 +1013,7 @@ mod test {
 
     #[test]
     fn test_mint_and_burn() {
-        let (env, contract_id, admin, staker) = setup_env();
+        let (env, contract_id, admin, staker, _) = setup_env();
         let client = SyntheticAssetsClient::new(&env, &contract_id);
 
         let oracle = Address::generate(&env);
@@ -1049,8 +1049,49 @@ mod test {
     }
 
     #[test]
+    fn test_total_supply_tracks_position_through_mint_and_burn() {
+        let (env, contract_id, admin, staker, collateral_token) = setup_env();
+        let client = SyntheticAssetsClient::new(&env, &contract_id);
+        let symbol = String::from_str(&env, "sXLM");
+        let second_staker = Address::generate(&env);
+        let collateral_client = StellarAssetClient::new(&env, &collateral_token);
+        collateral_client.mint(&second_staker, &10_000_000_000);
+        let oracle = Address::generate(&env);
+        client.register_asset(&admin, &symbol, &oracle);
+        client.update_price(&oracle, &symbol, &PRICE_SCALE);
+
+        let users = [staker, second_staker];
+        let mut expected_supply = 0_i128;
+        for (index, (user, synth_amount)) in
+            users.iter().zip([10_000_000_i128, 20_000_000]).enumerate()
+        {
+            expected_supply += synth_amount;
+            client.mint(user, &symbol, &(synth_amount * 4), &synth_amount);
+            assert_eq!(client.get_asset(&symbol).total_supply, expected_supply);
+            let user_supply: i128 = users[..=index]
+                .iter()
+                .map(|user| client.get_position(user).synth_amount)
+                .sum();
+            assert_eq!(client.get_asset(&symbol).total_supply, user_supply);
+        }
+
+        env.ledger()
+            .with_mut(|l| l.sequence_number += FEE_DELAY_LEDGERS);
+        for (user, burn_amount) in users.iter().zip([5_000_000_i128, 10_000_000]) {
+            expected_supply -= burn_amount;
+            client.burn(user, &symbol, &burn_amount);
+            assert_eq!(client.get_asset(&symbol).total_supply, expected_supply);
+            let user_supply: i128 = users
+                .iter()
+                .map(|user| client.get_position(user).synth_amount)
+                .sum();
+            assert_eq!(client.get_asset(&symbol).total_supply, user_supply);
+        }
+    }
+
+    #[test]
     fn test_debt_index_accrual() {
-        let (env, contract_id, admin, _staker) = setup_env();
+        let (env, contract_id, admin, _staker, _) = setup_env();
         let client = SyntheticAssetsClient::new(&env, &contract_id);
 
         let initial = client.get_debt_index();
@@ -1065,7 +1106,7 @@ mod test {
 
     #[test]
     fn test_pause_unpause() {
-        let (env, contract_id, admin, staker) = setup_env();
+        let (env, contract_id, admin, staker, _) = setup_env();
         let client = SyntheticAssetsClient::new(&env, &contract_id);
 
         client.pause(&admin);
