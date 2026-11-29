@@ -242,6 +242,20 @@ const nextConfig: NextConfig = {
               priority: 20,
               reuseExistingChunk: true,
             },
+            stellarSdk: {
+              test: /[\\/]node_modules[\\/]@stellar[\\/]stellar-sdk[\\/]/,
+              name: "stellar-sdk",
+              chunks: "all",
+              priority: 28,
+              enforce: true,
+            },
+            stellarWalletsKit: {
+              test: /[\\/]node_modules[\\/]@creit\.tech[\\/]stellar-wallets-kit[\\/]/,
+              name: "stellar-wallets-kit",
+              chunks: "all",
+              priority: 28,
+              enforce: true,
+            },
           },
         },
       };
