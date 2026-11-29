@@ -46,7 +46,9 @@ pub mod mock_token;
 
 /// Enhanced test assertion helpers.
 pub mod assertions;
-pub use assertions::{assert_auth_required, assert_event_emitted, assert_near, assert_panics};
+pub use assertions::{
+    assert_auth_required, assert_event_emitted, assert_near, assert_panics, assert_value_conserved,
+};
 
 /// Property-based fuzzing strategies for Soroban types.
 ///
@@ -56,5 +58,7 @@ pub mod fuzz;
 #[cfg(feature = "testutils")]
 pub use fuzz::FuzzTester;
 
+#[cfg(test)]
+mod invariant_tests;
 #[cfg(test)]
 mod test;

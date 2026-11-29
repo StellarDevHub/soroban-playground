@@ -62,6 +62,18 @@ checker.add_invariant("balance valid", || {
 assert!(checker.check_all().is_ok());
 ```
 
+#### Supply conservation
+
+Use `is_value_conserved` after each operation in a generated state-transition
+sequence. Include every user balance and contract-held pool/reserve balance
+exactly once; checked addition means overflow fails the invariant.
+
+```rust
+use property_testing::is_value_conserved;
+
+assert!(is_value_conserved(total_supply, &user_balances, &pool_balances));
+```
+
 ### 3. BoundaryTester
 
 Explicitly tests boundary conditions, overflows, underflows, and edge‑case values.
