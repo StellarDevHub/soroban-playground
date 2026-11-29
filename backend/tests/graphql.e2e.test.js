@@ -377,6 +377,28 @@ describe('GraphQL E2E — Error handling', () => {
     );
   });
 
+  it('rejects recursive queries that exceed the maximum depth', async () => {
+    const res = await gql(
+      app,
+      `{
+        projects {
+          files {
+            project {
+              files {
+                project {
+                  files { filename }
+                }
+              }
+            }
+          }
+        }
+      }`
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body.errors[0].extensions.code).toBe('QUERY_DEPTH_EXCEEDED');
+  });
+
   it('rejects query exceeding complexity limit', async () => {
     // compileBatch has complexity 20, nesting many of these should trip the limit
     const heavyQuery = Array.from(

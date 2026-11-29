@@ -6,13 +6,17 @@ import {
   hashQuery,
 } from '../src/graphql/persistedQueries.js';
 
-function makeApp() {
+function makeApp({ requirePersistedQueries = false } = {}) {
   const app = express();
   app.use(express.json());
   app.use('/graphql', createPersistedQueryRouter());
-  app.post('/graphql', createPersistedQueryMiddleware(), (req, res) => {
-    res.json({ query: req.body.query ?? null });
-  });
+  app.post(
+    '/graphql',
+    createPersistedQueryMiddleware({ requirePersistedQueries }),
+    (req, res) => {
+      res.json({ query: req.body.query ?? null });
+    }
+  );
   return app;
 }
 
@@ -46,6 +50,37 @@ describe('persisted GraphQL queries', () => {
     const response = await request(app)
       .post('/graphql')
       .send({
+        extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body.errors[0].extensions.code).toBe(
+      'PERSISTED_QUERY_NOT_FOUND'
+    );
+  });
+
+  it('rejects ad-hoc GraphQL documents when persisted queries are required', async () => {
+    const app = makeApp({ requirePersistedQueries: true });
+
+    const response = await request(app)
+      .post('/graphql')
+      .send({ query: '{ health }' });
+
+    expect(response.status).toBe(400);
+    expect(response.body.errors[0].extensions.code).toBe(
+      'PERSISTED_QUERY_REQUIRED'
+    );
+  });
+
+  it('does not execute inline queries with unregistered hashes', async () => {
+    const app = makeApp({ requirePersistedQueries: true });
+    const query = '{ health }\n# unregistered query';
+    const hash = hashQuery(query);
+
+    const response = await request(app)
+      .post('/graphql')
+      .send({
+        query,
         extensions: { persistedQuery: { version: 1, sha256Hash: hash } },
       });
 
