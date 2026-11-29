@@ -17,6 +17,11 @@ import {
   ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
+import {
+  MAX_UPLOAD_SIZE,
+  uploadStreamToS3,
+  extractMultipartFile,
+} from './fileStorageService.js';
 import { Readable } from 'stream';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -40,7 +45,7 @@ const STORAGE_CONFIG = {
 };
 
 // Initialize S3 client
-const sa3Client = new S3Client({
+const s3Client = new S3Client({
   endpoint: STORAGE_CONFIG.endpoint,
   region: STORAGE_CONFIG.region,
   credentials: {
@@ -261,6 +266,42 @@ export class StorageService {
   constructor(options = {}) {
     this.bucket = options.bucket || STORAGE_CONFIG.bucket;
     this.client = options.client || s3Client;
+  }
+
+  /**
+   * Stream a file directly to S3/R2 without buffering it in server memory.
+   * Enforces the 25MB upload limit and verifies the returned ETag.
+   * @param {import('stream').Readable} stream - File content stream
+   * @param {string} key - Storage key
+   * @param {object} [options] - Upload options (metadata, checksum, etc.)
+   * @returns {Promise<object>} Upload result with integrity metadata
+   */
+  async uploadStream(stream, key, options = {}) {
+    return uploadStreamToS3({
+      ...options,
+      client: options.client || this.client,
+      bucket: options.bucket || this.bucket,
+      stream,
+      key,
+    });
+  }
+
+  /**
+   * Stream a multipart/form-data file part straight into S3/R2.
+   * @param {import('http').IncomingMessage} request - HTTP request
+   * @param {string} key - Storage key
+   * @param {object} [options] - Upload options (field, metadata, checksum)
+   * @returns {Promise<object>} Upload result with integrity metadata
+   */
+  async uploadMultipart(request, key, options = {}) {
+    const { field, maxBytes = MAX_UPLOAD_SIZE, ...rest } = options;
+    const file = await extractMultipartFile(request, { field, maxBytes });
+    return this.uploadStream(file.stream, key, {
+      ...rest,
+      maxBytes,
+      contentType: rest.contentType || file.contentType,
+      metadata: { ...(rest.metadata || {}), filename: file.filename },
+    });
   }
 
   /**
@@ -546,8 +587,7 @@ export class StorageService {
    * @returns {Promise<object>} Upload result
    */
   async putObject(key, content, metadata = {}) {
-    const buffer =
-      typeof content === 'string' ? Buffer.from(content) : content;
+    const buffer = typeof content === 'string' ? Buffer.from(content) : content;
     await uploadBuffer(buffer, key, metadata);
     return {
       key,

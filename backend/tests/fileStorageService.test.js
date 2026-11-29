@@ -2,9 +2,63 @@
 // SPDX-License-Identifier: MIT
 
 // Comprehensive test suite for the File Storage Service (Issue #970).
-// Covers fileService.js batch operations and storage.js route parsing.
+// Covers fileService.js batch operations and storage.js route parsing,
+// plus streaming S3/R2 multipart uploads (Issue #2006).
 
 import { jest } from '@jest/globals';
+import crypto from 'crypto';
+import { Readable, PassThrough } from 'stream';
+
+// ── Mock lib-storage Upload (simulates S3 ETag generation) ───────────────────
+
+jest.mock('@aws-sdk/lib-storage', () => {
+  const state = { calls: [], etagOverride: null, omitEtag: false };
+  return {
+    __state: state,
+    Upload: class MockUpload {
+      constructor(options) {
+        state.calls.push(options);
+        this.options = options;
+      }
+
+      async done() {
+        const chunks = [];
+        for await (const chunk of this.options.params.Body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const body = Buffer.concat(chunks);
+        const partSize = this.options.partSize;
+        const digests = [];
+        const nodeCrypto = require('crypto');
+        for (let offset = 0; offset < body.length; offset += partSize) {
+          digests.push(
+            nodeCrypto
+              .createHash('md5')
+              .update(body.subarray(offset, offset + partSize))
+              .digest()
+          );
+        }
+        if (digests.length === 0) {
+          digests.push(nodeCrypto.createHash('md5').update(body).digest());
+        }
+        const etag =
+          digests.length === 1
+            ? digests[0].toString('hex')
+            : `${nodeCrypto
+                .createHash('md5')
+                .update(Buffer.concat(digests))
+                .digest('hex')}-${digests.length}`;
+
+        return {
+          ETag: state.omitEtag ? undefined : `"${state.etagOverride || etag}"`,
+          Location: `s3://${this.options.params.Bucket}/${this.options.params.Key}`,
+          partCount: digests.length,
+          bodySize: body.length,
+        };
+      }
+    },
+  };
+});
 
 // ── Mock database connection ──────────────────────────────────────────────────
 
@@ -284,9 +338,12 @@ describe('storage route — parseLedgerEntries', () => {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const eqIdx = trimmed.indexOf('=');
-        if (eqIdx > 0) {
-          const key = trimmed.slice(0, eqIdx).trim().replace(/^"|"$/g, '');
-          const rawVal = trimmed.slice(eqIdx + 1).trim();
+        const colonIdx = trimmed.indexOf(':');
+        const separator =
+          eqIdx > 0 && (colonIdx < 0 || eqIdx < colonIdx) ? eqIdx : colonIdx;
+        if (separator > 0) {
+          const key = trimmed.slice(0, separator).trim().replace(/^"|"$/g, '');
+          const rawVal = trimmed.slice(separator + 1).trim();
           try {
             entries[key] = JSON.parse(rawVal);
           } catch {
@@ -333,5 +390,245 @@ describe('storage route — parseLedgerEntries', () => {
   it('parses array values', () => {
     const result = parseLedgerEntries('"key": [1, 2, 3]');
     expect(result.key).toEqual([1, 2, 3]);
+  });
+});
+
+// ── Streaming multipart S3/R2 upload tests ─────────────────────────────────
+
+describe('streaming file storage', () => {
+  let storage;
+  let libStorage;
+
+  beforeAll(async () => {
+    libStorage = await import('@aws-sdk/lib-storage');
+    storage = await import('../src/services/fileStorageService.js');
+  });
+
+  beforeEach(() => {
+    libStorage.__state.calls.length = 0;
+    libStorage.__state.etagOverride = null;
+    libStorage.__state.omitEtag = false;
+  });
+
+  it('streams a large file with multipart Upload and verifies the ETag', async () => {
+    const size = 12 * 1024 * 1024 + 123;
+    const content = crypto.randomBytes(size);
+    const client = { send: jest.fn() };
+
+    const result = await storage.uploadStreamToS3({
+      client,
+      stream: Readable.from([content]),
+      key: 'artifacts/testnet/contract/contract.wasm',
+      bucket: 'test-bucket',
+      metadata: { contractId: 'contract-1' },
+      contentType: 'application/wasm',
+    });
+
+    expect(libStorage.__state.calls).toHaveLength(1);
+    const options = libStorage.__state.calls[0];
+    expect(options.client).toBe(client);
+    expect(options.params.Key).toBe('artifacts/testnet/contract/contract.wasm');
+    expect(options.params.ContentType).toBe('application/wasm');
+    expect(options.params.Metadata.contractId).toBe('contract-1');
+    expect(options.partSize).toBe(5 * 1024 * 1024);
+    expect(options.queueSize).toBe(4);
+    expect(options.leavePartsOnError).toBe(false);
+    expect(Buffer.isBuffer(options.params.Body)).toBe(false);
+
+    expect(result.size).toBe(size);
+    expect(result.partCount).toBe(3);
+    expect(result.etagVerified).toBe(true);
+    expect(result.etag).toBe(result.expectedEtag);
+    expect(result.sha256).toBe(
+      crypto.createHash('sha256').update(content).digest('hex')
+    );
+    expect(result.contentHash).toBe(result.sha256);
+  });
+
+  it('uses a single part ETag for small files', async () => {
+    const content = Buffer.from('small wasm artifact');
+    const result = await storage.uploadStreamToS3({
+      client: {},
+      stream: Readable.from([content]),
+      key: 'small.wasm',
+    });
+
+    expect(result.partCount).toBe(1);
+    expect(result.etag).toBe(
+      crypto.createHash('md5').update(content).digest('hex')
+    );
+  });
+
+  it('accepts a matching caller supplied checksum and rejects a wrong one', async () => {
+    const content = Buffer.from('checksum protected payload');
+    const sha256 = crypto.createHash('sha256').update(content).digest('hex');
+    const options = {
+      client: {},
+      stream: Readable.from([content]),
+      key: 'checked.bin',
+      expectedChecksum: sha256,
+    };
+
+    await expect(storage.uploadStreamToS3(options)).resolves.toMatchObject({
+      size: content.length,
+      sha256,
+    });
+
+    await expect(
+      storage.uploadStreamToS3({
+        ...options,
+        stream: Readable.from([content]),
+        expectedChecksum: '0'.repeat(64),
+      })
+    ).rejects.toThrow(storage.ChecksumMismatchError);
+  });
+
+  it('rejects a tampered ETag returned by the provider', async () => {
+    libStorage.__state.etagOverride = 'deadbeef';
+    await expect(
+      storage.uploadStreamToS3({
+        client: {},
+        stream: Readable.from([Buffer.from('payload')]),
+        key: 'tampered.bin',
+      })
+    ).rejects.toThrow(storage.ChecksumMismatchError);
+  });
+
+  it('enforces the 25MB limit while streaming', async () => {
+    const limit = storage.MAX_UPLOAD_SIZE;
+    await expect(
+      storage.uploadStreamToS3({
+        client: {},
+        stream: Readable.from([
+          Buffer.alloc(limit - 1),
+          Buffer.from('one byte too many'),
+        ]),
+        key: 'too-large.bin',
+      })
+    ).rejects.toThrow(storage.UploadTooLargeError);
+
+    libStorage.__state.calls.length = 0;
+    await expect(
+      storage.uploadStreamToS3({
+        client: {},
+        stream: Readable.from([Buffer.from('small')]),
+        key: 'declared-too-large.bin',
+        contentLength: limit + 1,
+      })
+    ).rejects.toThrow(storage.UploadTooLargeError);
+    expect(libStorage.__state.calls).toHaveLength(0);
+  });
+
+  it('exposes the streaming API on the S3 storage adapter', async () => {
+    const { StorageService } =
+      await import('../src/services/storageService.js');
+    const service = new StorageService({ client: {}, bucket: 'injected' });
+    const content = Buffer.from('storage adapter payload');
+
+    const result = await service.uploadStream(
+      Readable.from([content]),
+      'adapter/payload.bin'
+    );
+
+    expect(result.size).toBe(content.length);
+    expect(result.etagVerified).toBe(true);
+    expect(libStorage.__state.calls[0].params.Bucket).toBe('injected');
+  });
+
+  it('extracts a multipart file part without buffering the request', async () => {
+    const boundary = '----soroban-test-boundary';
+    const fileBytes = crypto.randomBytes(1024);
+    const request = new PassThrough();
+    request.headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    };
+
+    const partPromise = storage.extractMultipartFile(request, {
+      field: 'file',
+    });
+    const body = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="meta"\r\n\r\nignored\r\n`
+      ),
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="contract.wasm"\r\nContent-Type: application/wasm\r\n\r\n`
+      ),
+      fileBytes,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+
+    for (let offset = 0; offset < body.length; offset += 97) {
+      request.write(body.subarray(offset, offset + 97));
+    }
+    request.end();
+
+    const file = await partPromise;
+    const chunks = [];
+    for await (const chunk of file.stream) chunks.push(chunk);
+
+    expect(file.filename).toBe('contract.wasm');
+    expect(file.contentType).toBe('application/wasm');
+    expect(file.field).toBe('file');
+    expect(Buffer.concat(chunks)).toEqual(fileBytes);
+  });
+
+  it('enforces the size limit while extracting a multipart part', async () => {
+    const boundary = '----soroban-limit-boundary';
+    const request = new PassThrough();
+    request.headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    };
+
+    const partPromise = storage.extractMultipartFile(request, {
+      field: 'file',
+      maxBytes: 8,
+    });
+    request.end(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="big.bin"\r\n\r\n${'x'.repeat(
+          32
+        )}\r\n--${boundary}--\r\n`
+      )
+    );
+
+    const file = await partPromise;
+    await expect(
+      (async () => {
+        for await (const chunk of file.stream) {
+          void chunk;
+        }
+      })()
+    ).rejects.toThrow(storage.UploadTooLargeError);
+  });
+
+  it('uploads a multipart request through the service API', async () => {
+    const boundary = '----soroban-upload-boundary';
+    const fileBytes = Buffer.from('multipart contract source bundle');
+    const request = new PassThrough();
+    request.headers = {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    };
+
+    const uploadPromise = new storage.FileStorageService({
+      client: {},
+      bucket: 'test-bucket',
+    }).uploadMultipart(request, 'uploads/bundle.tar.gz');
+
+    request.end(
+      Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="bundle.tar.gz"\r\nContent-Type: application/gzip\r\n\r\n`
+        ),
+        fileBytes,
+        Buffer.from(`\r\n--${boundary}--\r\n`),
+      ])
+    );
+
+    const result = await uploadPromise;
+    expect(result.size).toBe(fileBytes.length);
+    expect(result.etagVerified).toBe(true);
+    expect(libStorage.__state.calls[0].params.Metadata.filename).toBe(
+      'bundle.tar.gz'
+    );
   });
 });
