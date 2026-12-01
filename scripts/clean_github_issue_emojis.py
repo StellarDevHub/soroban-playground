@@ -9,6 +9,8 @@ import subprocess
 import concurrent.futures
 import sys
 
+import utils.transport
+import utils.session
 def strip_emojis(text):
     emoji_pattern = re.compile(
         "["

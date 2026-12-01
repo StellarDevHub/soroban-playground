@@ -108,4 +108,6 @@ pub enum Error {
     WrongPoolType = 13,
     Overflow = 14,
     NftNotInPool = 15,
+    SlippageExceeded = 16,
+    InvalidFeeSplit = 17,
 }
