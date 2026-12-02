@@ -424,5 +424,3 @@ impl Governance {
         env.events().publish((symbol_short!("delegated"),), from);
         Ok(())
     }
-
-
