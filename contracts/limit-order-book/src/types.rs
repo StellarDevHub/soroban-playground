@@ -114,12 +114,8 @@ pub enum InstanceKey {
 /// Persistent storage keys.
 #[contracttype]
 pub enum DataKey {
-
     Order(u64),
     OrderIndex(u64),
     PriceLevel(Side, i128),
     MatchedFills,
-
-
-
 }
