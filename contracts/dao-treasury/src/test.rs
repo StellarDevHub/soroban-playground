@@ -345,7 +345,6 @@ fn test_get_nonexistent_tx_fails() {
     assert_eq!(result, Err(Ok(Error::TransactionNotFound)));
 }
 
-
 #[test]
 fn test_treasury_timelock_starts_when_transaction_is_queued() {
     let (env, owner, admin, operator, client) = setup();

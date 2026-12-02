@@ -190,9 +190,9 @@ fn test_zero_dust_loss_over_10000_distributions_with_prime_shares() {
     );
 
     let alice = Address::generate(&env); // 31 shares (prime)
-    let bob = Address::generate(&env);   // 43 shares (prime)
+    let bob = Address::generate(&env); // 43 shares (prime)
     let carol = Address::generate(&env); // 23 shares (prime)
-    // 31 + 43 + 23 = 97 shares (100%)
+                                         // 31 + 43 + 23 = 97 shares (100%)
 
     client.buy_shares(&alice, &trust_id, &31);
     client.buy_shares(&bob, &trust_id, &43);

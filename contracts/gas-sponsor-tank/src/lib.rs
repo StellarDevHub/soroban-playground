@@ -137,7 +137,9 @@ impl GasSponsorTank {
         env.storage().instance().set(&TOTAL_RESERVES_KEY, &0i128);
         env.storage().instance().set(&INITIALIZED_KEY, &true);
         // Sensible drainage-prevention defaults.
-        env.storage().instance().set(&BUCKET_CAP_KEY, &max_gas_per_tx);
+        env.storage()
+            .instance()
+            .set(&BUCKET_CAP_KEY, &max_gas_per_tx);
         env.storage().instance().set(&REFILL_RATE_KEY, &1i128);
         env.storage()
             .instance()
@@ -378,10 +380,7 @@ impl GasSponsorTank {
     }
 
     fn refill_rate(env: &Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&REFILL_RATE_KEY)
-            .unwrap_or(1)
+        env.storage().instance().get(&REFILL_RATE_KEY).unwrap_or(1)
     }
 
     /// Loads the bucket for `(user, target)`, refilling it for elapsed time.
@@ -469,7 +468,8 @@ impl GasSponsorTank {
         }
 
         let preimage = Self::attestation_preimage(env, user, target, method, max_fee, nonce);
-        env.crypto().ed25519_verify(&public_key, &preimage, signature);
+        env.crypto()
+            .ed25519_verify(&public_key, &preimage, signature);
 
         env.storage().persistent().set(&nonce_key, &nonce);
         Ok(())
@@ -813,17 +813,11 @@ mod tests {
     // ── Rate limiting / drainage prevention ─────────────────────────────────
 
     /// Registers a relayer keypair and returns its signing key.
-    fn setup_relayer(
-        env: &Env,
-        client: &GasSponsorTankClient,
-        sponsor: &Address,
-    ) -> SigningKey {
+    fn setup_relayer(env: &Env, client: &GasSponsorTankClient, sponsor: &Address) -> SigningKey {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let public_key = BytesN::from_array(env, &signing.verifying_key().to_bytes());
         let relayer = Address::generate(env);
-        client
-            .set_relayer(sponsor, &relayer, &public_key)
-            .unwrap();
+        client.set_relayer(sponsor, &relayer, &public_key).unwrap();
         signing
     }
 

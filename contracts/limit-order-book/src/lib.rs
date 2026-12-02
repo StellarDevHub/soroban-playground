@@ -21,12 +21,12 @@ mod types;
 use soroban_sdk::{contract, contractimpl, symbol_short, vec, Address, Env, Vec};
 
 use crate::storage::{
-    add_total_volume, enqueue_order, get_admin, get_best_price, get_order, get_raw_order, get_order_count,
-    get_price_level, is_initialized, is_paused, remove_price_level, set_admin,
+    add_total_volume, enqueue_order, get_admin, get_best_price, get_order, get_order_count,
+    get_price_level, get_raw_order, is_initialized, is_paused, remove_price_level, set_admin,
     set_best_price, set_order, set_order_count, set_paused, set_price_level, unlink_order,
     NULL_IDX,
 };
-use crate::types::{Error, Order, OrderStatus, Side, Trade, MAX_MATCHED_FILLS, DataKey};
+use crate::types::{DataKey, Error, Order, OrderStatus, Side, Trade, MAX_MATCHED_FILLS};
 
 #[contract]
 pub struct LimitOrderBookContract;
@@ -121,7 +121,6 @@ impl LimitOrderBookContract {
         // Attempt immediate matching (enqueues remaining quantity into bucketed price-level queue)
         Self::try_match(&env, id)?;
 
-
         Ok(id)
     }
 
@@ -140,7 +139,8 @@ impl LimitOrderBookContract {
         unlink_order(&env, &order);
         order.status = OrderStatus::Cancelled;
         set_order(&env, &order);
-        env.events().publish((symbol_short!("cancelled"),), (order_id,));
+        env.events()
+            .publish((symbol_short!("cancelled"),), (order_id,));
         Ok(())
     }
 
@@ -246,7 +246,6 @@ impl LimitOrderBookContract {
         let mut total_matched_volume: i128 = 0;
         let ledger_seq = env.ledger().sequence();
 
-
         let mut best_opp_price = get_best_price(env, opposite_side);
         let initial_best_opp_price = best_opp_price;
 
@@ -269,12 +268,9 @@ impl LimitOrderBookContract {
 
             let exec_price = best_opp_price;
 
-
             let mut cur = level.nodes.get(level.head_idx);
             let mut head_changed = false;
-            while aggressor.remaining > 0
-                && fills < MAX_MATCHED_FILLS
-                && level.head_idx != NULL_IDX
+            while aggressor.remaining > 0 && fills < MAX_MATCHED_FILLS && level.head_idx != NULL_IDX
             {
                 let head_idx = level.head_idx;
                 let mut node = match cur.take() {
@@ -343,10 +339,11 @@ impl LimitOrderBookContract {
         }
 
         if total_matched_volume > 0 {
-
             add_total_volume(env, total_matched_volume);
 
-            env.storage().temporary().set(&DataKey::MatchedFills, &fills);
+            env.storage()
+                .temporary()
+                .set(&DataKey::MatchedFills, &fills);
             set_order(env, &aggressor);
         }
 
