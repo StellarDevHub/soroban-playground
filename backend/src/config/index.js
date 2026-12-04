@@ -103,12 +103,20 @@ const DEFAULTS = {
   HEAP_DUMP_DIR: '/tmp/heapdumps',
   HEAP_DUMP_INTERVAL_MS: 30000,
   SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+  SOROBAN_RPC_FALLBACK_URLS: undefined,
+  SOROBAN_RPC_PUBLIC_URL: 'https://soroban-testnet.stellar.org',
+  QUICKNODE_RPC_URL: undefined,
+  BLOCKDAEMON_RPC_URL: undefined,
+  HORIZON_URLS:
+    'https://horizon-testnet.stellar.org,https://horizon.stellar.org',
+  RPC_HEALTH_CHECK_INTERVAL_MS: 10000,
+  RPC_MAX_LEDGER_LAG: 50,
   INDEXER_POLL_INTERVAL_MS: 5000,
   BACKUP_ENABLED: false,
   BACKUP_CRON_SCHEDULE: '0 2 * * *',
   BACKUP_S3_PREFIX: 'sqlite-backups/',
   BACKUP_S3_REGION: 'us-east-1',
-  BACKUP_RETENTION_COUNT: 30,
+  BACKUP_RETENTION_DAYS: 30,
   STELLAR_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
   JWT_SECRET: undefined,
   JWT_ACCESS_TOKEN_TTL_MS: 15 * 60 * 1000,
@@ -441,6 +449,43 @@ export function createConfig(env = process.env, options = {}) {
     },
     network: {
       default: cleanString(env.DEFAULT_NETWORK, DEFAULTS.DEFAULT_NETWORK),
+      rpc: {
+        primaryUrl: cleanString(env.SOROBAN_RPC_URL, DEFAULTS.SOROBAN_RPC_URL),
+        publicUrl: cleanString(
+          env.SOROBAN_RPC_PUBLIC_URL,
+          DEFAULTS.SOROBAN_RPC_PUBLIC_URL
+        ),
+        quicknodeUrl: cleanString(
+          env.QUICKNODE_RPC_URL,
+          DEFAULTS.QUICKNODE_RPC_URL
+        ),
+        blockdaemonUrl: cleanString(
+          env.BLOCKDAEMON_RPC_URL,
+          DEFAULTS.BLOCKDAEMON_RPC_URL
+        ),
+        fallbackUrls: cleanString(
+          env.SOROBAN_RPC_FALLBACK_URLS,
+          DEFAULTS.SOROBAN_RPC_FALLBACK_URLS
+        ),
+        healthCheckIntervalMs: toInt(
+          env.RPC_HEALTH_CHECK_INTERVAL_MS,
+          DEFAULTS.RPC_HEALTH_CHECK_INTERVAL_MS,
+          'RPC_HEALTH_CHECK_INTERVAL_MS',
+          warnings,
+          { min: 1000 }
+        ),
+        maxLedgerLag: toInt(
+          env.RPC_MAX_LEDGER_LAG,
+          DEFAULTS.RPC_MAX_LEDGER_LAG,
+          'RPC_MAX_LEDGER_LAG',
+          warnings,
+          { min: 0 }
+        ),
+      },
+      horizonUrls: cleanString(env.HORIZON_URLS, DEFAULTS.HORIZON_URLS)
+        .split(',')
+        .map((url) => url.trim())
+        .filter(Boolean),
     },
     simulationDelays: {
       deployMs: toInt(
@@ -613,14 +658,8 @@ export function createConfig(env = process.env, options = {}) {
       s3Bucket: cleanString(env.BACKUP_S3_BUCKET, undefined),
       s3Prefix: cleanString(env.BACKUP_S3_PREFIX, DEFAULTS.BACKUP_S3_PREFIX),
       s3Region: cleanString(env.BACKUP_S3_REGION, DEFAULTS.BACKUP_S3_REGION),
-      encryptionKey: cleanString(env.BACKUP_ENCRYPTION_KEY, undefined),
-      retentionCount: toInt(
-        env.BACKUP_RETENTION_COUNT,
-        DEFAULTS.BACKUP_RETENTION_COUNT,
-        'BACKUP_RETENTION_COUNT',
-        warnings,
-        { min: 1, max: 365 }
-      ),
+      kmsProvider: cleanString(env.BACKUP_KMS_PROVIDER, undefined),
+      retentionDays: DEFAULTS.BACKUP_RETENTION_DAYS,
       tempDir: cleanString(env.BACKUP_TEMP_DIR, undefined),
     },
   };

@@ -29,8 +29,14 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import MobileEditor from "@/components/MobileEditor";
+import EditorTabs from "@/components/EditorTabs";
 import { preloadMonacoEditor } from "@/lib/editorLoadScheduler";
 import { findTemplate } from "@/lib/templates";
+import {
+  flushEmergencyWorkspaceDump,
+  readEmergencyWorkspaceDump,
+  scheduleEmergencyWorkspaceDump,
+} from "@/state/workspaceStore";
 
 const Editor = dynamic(() => import("@/components/Editor"), {
   ssr: false,
@@ -72,6 +78,7 @@ import CallPanel from "@/components/CallPanel";
 import StateMachineModeler from "@/components/Visualizer/StateMachineModeler";
 import StorageViewer from "@/components/StorageViewer";
 import TransactionCallGraph from "@/components/TransactionCallGraph";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import StorageTimeline from "@/components/StorageTimeline";
 import PredictionMarketPanel, {
   MarketData,
@@ -80,6 +87,7 @@ import WalletConnect from "@/components/WalletConnect";
 import TransactionStatus from "@/components/TransactionStatus";
 import VestingDashboard, {
   VestingScheduleData,
+  vestedAmountAt,
 } from "@/components/VestingDashboard";
 import IdentityPortal, { IdentityData } from "@/components/IdentityPortal";
 import LendingDashboard from "@/components/LendingDashboard";
@@ -124,7 +132,8 @@ import {
 } from "@/state/storageTimeline";
 import { parseContractAbiFromSource } from "@/utils/contractAbi";
 
-const DEFAULT_CODE = `#![no_std]
+const DEFAULT_CODE = `\
+#![no_std]
 use soroban_sdk::{contract, contractimpl, symbol_short, Env, Symbol};
 
 #[contract]
@@ -318,7 +327,49 @@ export default function Home() {
     return preloadMonacoEditor();
   }, []);
 
-  const [code, setCode] = useState(DEFAULT_CODE);
+  const [fileBuffers, setFileBuffers] = useState<Record<string, string>>({
+    "src/lib.rs": DEFAULT_CODE,
+  });
+  const [activeFile, setActiveFile] = useState("src/lib.rs");
+  const code = fileBuffers[activeFile] ?? "";
+  const setCode = useCallback(
+    (nextCode: string) => {
+      setFileBuffers((current) => ({ ...current, [activeFile]: nextCode }));
+    },
+    [activeFile],
+  );
+  const workspaceDumpRef = useRef({ files: fileBuffers, activeFile });
+  workspaceDumpRef.current = { files: fileBuffers, activeFile };
+
+  useEffect(() => {
+    const recovered = readEmergencyWorkspaceDump();
+    if (recovered) {
+      setFileBuffers(recovered.files);
+      setActiveFile(recovered.activeFile);
+    }
+  }, []);
+
+  useEffect(() => {
+    scheduleEmergencyWorkspaceDump({ files: fileBuffers, activeFile });
+  }, [activeFile, fileBuffers]);
+
+  useEffect(() => {
+    const flush = () => flushEmergencyWorkspaceDump(workspaceDumpRef.current);
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, []);
+
+  const createSourceFile = useCallback(() => {
+    let suffix = 1;
+    let path = `src/new-file-${suffix}.rs`;
+    while (fileBuffers[path] !== undefined) {
+      suffix += 1;
+      path = `src/new-file-${suffix}.rs`;
+    }
+    setFileBuffers((current) => ({ ...current, [path]: "" }));
+    setActiveFile(path);
+  }, [fileBuffers]);
+
   const [loadedTemplateId, setLoadedTemplateId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -337,6 +388,28 @@ export default function Home() {
       `Loaded template "${template.name}" into the editor.`,
     ]);
   }, []);
+
+  // Synchronize active code buffer to localStorage for instant recovery upon crash
+  useEffect(() => {
+    if (typeof window !== "undefined" && code) {
+      try {
+        localStorage.setItem("soroban_editor_code", code);
+      } catch {
+        // quota exceeded or private mode
+      }
+    }
+  }, [code]);
+
+  useEffect(() => {
+    const handleRecover = (e: Event) => {
+      const custom = e as CustomEvent<{ key: string; data: string }>;
+      if (custom.detail?.data) {
+        setCode(custom.detail.data);
+      }
+    };
+    window.addEventListener("soroban:recover-workspace", handleRecover);
+    return () => window.removeEventListener("soroban:recover-workspace", handleRecover);
+  }, [setCode]);
   const [formatDiagnostics, setFormatDiagnostics] = useState<
     RustFormatDiagnostic[]
   >([]);
@@ -1358,8 +1431,19 @@ export default function Home() {
         functionName: "revoke",
         args: { schedule_id: String(scheduleId) },
       });
+      const revokedTimestamp = Math.floor(Date.now() / 1000);
       setVestingSchedules((prev) =>
-        prev.map((s) => (s.id === scheduleId ? { ...s, revoked: true } : s)),
+        prev.map((s) => {
+          if (s.id !== scheduleId) return s;
+          const vestedAmount = vestedAmountAt(s, revokedTimestamp);
+          return {
+            ...s,
+            releasedAmount: vestedAmount,
+            revokedAmount: s.totalAmount - vestedAmount,
+            revoked: true,
+            revokedTimestamp,
+          };
+        }),
       );
       updateTx(txId, { status: "success" });
       appendLog(`[vesting] Schedule #${scheduleId} revoked`);
@@ -2678,36 +2762,65 @@ export default function Home() {
                     />
                   </div>
                 </div>
-                <Editor
-                  code={code}
-                  setCode={setCode}
-                  onFormat={handleFormat}
-                  formatDiagnostics={formatDiagnostics}
+                <EditorTabs
+                  files={Object.keys(fileBuffers)}
+                  activeFile={activeFile}
+                  onSelect={setActiveFile}
+                  onCreate={createSourceFile}
                 />
+                <ErrorBoundary
+                  level="widget"
+                  componentName="Monaco Editor"
+                  storageBackupKey="soroban_editor_code"
+                  onRecoverWorkspace={() => {
+                    try {
+                      const backup = localStorage.getItem("soroban_editor_code");
+                      if (backup) {
+                        setCode(backup);
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  <Editor
+                    code={code}
+                    setCode={setCode}
+                    modelKey={activeFile}
+                    viewStateKey={`playground/${activeFile}`}
+                    onFormat={handleFormat}
+                    formatDiagnostics={formatDiagnostics}
+                  />
+                </ErrorBoundary>
               </section>
             }
             output={
               <aside className="flex flex-col gap-4 bg-slate-950/40 p-4">
-                <DeployPanel
-                  preflight={
-                    <PreflightChecklist
-                      apiBaseUrl={DEFAULT_API_BASE_URL}
-                      wasmPath={lastArtifactName}
-                      enabled={hasCompiled && !isCompiling && !isDeploying}
-                      onPlanChange={setDeploymentPlan}
-                    />
-                  }
-                  deploymentAllowed={Boolean(deploymentPlan)}
-                  networkLabel={deploymentPlan?.network || "selected network"}
-                  onCompile={handleCompile}
-                  onDeploy={handleDeploy}
-                  isCompiling={isCompiling}
-                  isDeploying={isDeploying}
-                  hasCompiled={hasCompiled}
-                  compileSummary={compileSummary}
-                  compileError={compileError}
-                  contractId={contractId}
-                />
+                <ErrorBoundary
+                  level="widget"
+                  componentName="Deploy & Build Panel"
+                >
+                  <DeployPanel
+                    preflight={
+                      <PreflightChecklist
+                        apiBaseUrl={DEFAULT_API_BASE_URL}
+                        wasmPath={lastArtifactName}
+                        enabled={hasCompiled && !isCompiling && !isDeploying}
+                        onPlanChange={setDeploymentPlan}
+                      />
+                    }
+                    deploymentAllowed={Boolean(deploymentPlan)}
+                    networkLabel={deploymentPlan?.network || "selected network"}
+                    onCompile={handleCompile}
+                    onDeploy={handleDeploy}
+                    isCompiling={isCompiling}
+                    isDeploying={isDeploying}
+                    hasCompiled={hasCompiled}
+                    compileSummary={compileSummary}
+                    compileError={compileError}
+                    contractId={contractId}
+                  />
+                </ErrorBoundary>
                 <BranchConflictResolver code={code} onApplyCode={setCode} />
                 <button
                   type="button"
@@ -2774,26 +2887,31 @@ export default function Home() {
                   abi={contractAbi}
                   prefill={lifecyclePrefill}
                 />
-                <StateMachineModeler
-                  sourceCode={code}
-                  abi={contractAbi}
-                  contractId={contractId}
-                  currentState={
-                    typeof storage.state === "string"
-                      ? storage.state
-                      : typeof storage.lifecycle === "string"
-                        ? storage.lifecycle
-                        : typeof storage.status === "string"
-                          ? storage.status
-                          : null
-                  }
-                  onTransitionSelected={(transition, args) => {
-                    setLifecyclePrefill({
-                      functionName: transition.functionName,
-                      args,
-                    });
-                  }}
-                />
+                <ErrorBoundary
+                  level="widget"
+                  componentName="State Machine Modeler"
+                >
+                  <StateMachineModeler
+                    sourceCode={code}
+                    abi={contractAbi}
+                    contractId={contractId}
+                    currentState={
+                      typeof storage.state === "string"
+                        ? storage.state
+                        : typeof storage.lifecycle === "string"
+                          ? storage.lifecycle
+                          : typeof storage.status === "string"
+                            ? storage.status
+                            : null
+                    }
+                    onTransitionSelected={(transition, args) => {
+                      setLifecyclePrefill({
+                        functionName: transition.functionName,
+                        args,
+                      });
+                    }}
+                  />
+                </ErrorBoundary>
                 <div className="rounded-2xl border border-white/8 bg-white/5 p-4">
                   <div className="mb-3 flex items-center justify-between">
                     <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">
@@ -2913,11 +3031,16 @@ export default function Home() {
                     ))}
                   </div>
                 </div>
-                <TransactionCallGraph
-                  graph={transactionGraph}
-                  selectedNodeId={selectedGraphNodeId}
-                  onNodeSelect={handleGraphNodeSelect}
-                />
+                <ErrorBoundary
+                  level="widget"
+                  componentName="Transaction Call Graph"
+                >
+                  <TransactionCallGraph
+                    graph={transactionGraph}
+                    selectedNodeId={selectedGraphNodeId}
+                    onNodeSelect={handleGraphNodeSelect}
+                  />
+                </ErrorBoundary>
                 <StorageTimeline
                   totalFrames={storageTimeline.snapshots.length}
                   currentFrame={Math.max(storageTimeline.currentIndex, 0)}

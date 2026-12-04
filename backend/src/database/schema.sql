@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -190,6 +191,11 @@ CREATE TABLE IF NOT EXISTS api_keys (
     description TEXT,
     tier TEXT NOT NULL CHECK (tier IN ('free', 'standard', 'premium', 'admin')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'expired')),
+    scopes TEXT NOT NULL DEFAULT '["contracts:read","contracts:compile","contracts:deploy"]',
+    rotation_group_id TEXT,
+    rotation_role TEXT NOT NULL DEFAULT 'standalone' CHECK (rotation_role IN ('standalone', 'predecessor', 'successor')),
+    replaces_key_id INTEGER,
+    rotation_cutoff_at DATETIME,
     user_id INTEGER,
     organization_id INTEGER,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -258,6 +264,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_key_prefix ON api_keys(key_prefix);
 CREATE INDEX IF NOT EXISTS idx_api_keys_tenant_id ON api_keys(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_status ON api_keys(status);
+CREATE INDEX IF NOT EXISTS idx_api_keys_rotation_group ON api_keys(rotation_group_id, status);
 CREATE INDEX IF NOT EXISTS idx_rate_limit_usage_tenant_window ON rate_limit_usage(tenant_id, window_start, window_end);
 CREATE INDEX IF NOT EXISTS idx_rate_limit_usage_api_key_window ON rate_limit_usage(api_key_id, window_start, window_end);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rate_limit_usage_unique ON rate_limit_usage(api_key_id, endpoint, window_start, window_end);
@@ -470,5 +477,41 @@ INSERT OR IGNORE INTO templates (dir_name, name, description, category, complexi
 ('hello-world', 'Hello World', 'Minimal Soroban contract example', 'Utilities', 'Beginner', 'Testnet', '["minimal","example"]', '[]', '["Basic"]', '["Simple function call"]'),
 ('counter', 'Counter', 'Simple counter with state management', 'Utilities', 'Beginner', 'Testnet', '["state","storage"]', '[]', '["Basic","State Management"]', '["State persistence"]'),
 ('stablecoin', 'Stablecoin', 'Algorithmic stablecoin with collateral', 'DeFi', 'Advanced', 'Production', '["defi","collateral"]', '[{"name":"soroban-sdk","version":"^21.0"}]', '["Token Operations","Advanced"]', '["Minting","Burning","Price feed"]');
+
+-- Collaborative workspace documents synchronized with Yjs CRDT updates.
+CREATE TABLE IF NOT EXISTS yjs_documents (
+    project_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    snapshot TEXT NOT NULL DEFAULT '',
+    state_vector TEXT NOT NULL DEFAULT '',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (project_id, document_id)
+);
+
+CREATE TABLE IF NOT EXISTS yjs_document_updates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    update_data TEXT NOT NULL,
+    state_vector TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_yjs_document_updates_room
+    ON yjs_document_updates(project_id, document_id, id);
+
+-- Multi-file collaborative workspace backing store.
+CREATE TABLE IF NOT EXISTS workspace_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'rust',
+    content TEXT NOT NULL DEFAULT '',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_files_project
+    ON workspace_files(project_id, path);
 
 
