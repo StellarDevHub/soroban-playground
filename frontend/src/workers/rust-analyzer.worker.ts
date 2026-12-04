@@ -3,10 +3,17 @@
 import { createRustLanguageServer } from "../lib/rustLanguageServer";
 
 const workerScope = self as DedicatedWorkerGlobalScope;
-const languageServer = createRustLanguageServer((message) =>
-  workerScope.postMessage(message),
-);
 
 workerScope.onmessage = (event: MessageEvent) => {
-  languageServer.handleMessage(event.data);
+  const connection = event.data as { type?: unknown; port?: MessagePort };
+  if (connection?.type !== "connect" || !connection.port) return;
+
+  const port = connection.port;
+  const languageServer = createRustLanguageServer((message) =>
+    port.postMessage(message),
+  );
+  port.onmessage = (messageEvent: MessageEvent) => {
+    languageServer.handleMessage(messageEvent.data);
+  };
+  port.start();
 };
