@@ -9,7 +9,7 @@ interface RustDocument {
 }
 
 interface RustWorkerClientOptions {
-  createWorker: () => Worker;
+  createWorker: () => RustLanguageWorkerEndpoint;
   onDiagnostics: (uri: string, diagnostics: RustDiagnostic[]) => void;
   onStatusChange: (status: RustLanguageServiceStatus) => void;
   analyzeOffline?: (code: string) => RustDiagnostic[];
@@ -18,6 +18,14 @@ interface RustWorkerClientOptions {
   startupTimeoutMs?: number;
   restartBaseDelayMs?: number;
   restartMaxDelayMs?: number;
+}
+
+export interface RustLanguageWorkerEndpoint {
+  onmessage: ((event: MessageEvent) => void) | null;
+  onerror: ((event: ErrorEvent) => void) | null;
+  onmessageerror: ((event: MessageEvent) => void) | null;
+  postMessage: (message: unknown) => void;
+  terminate: () => void;
 }
 
 export interface RustLanguageWorkerClient {
@@ -41,7 +49,7 @@ export function createRustLanguageWorkerClient(
   } = options;
 
   const documents = new Map<string, RustDocument>();
-  let worker: Worker | null = null;
+  let worker: RustLanguageWorkerEndpoint | null = null;
   let status: RustLanguageServiceStatus = "starting";
   let disposed = false;
   let restartAttempts = 0;
@@ -75,7 +83,11 @@ export function createRustLanguageWorkerClient(
     pendingHeartbeatId = null;
   };
 
-  const postDocument = (target: Worker, uri: string, document: RustDocument) => {
+  const postDocument = (
+    target: RustLanguageWorkerEndpoint,
+    uri: string,
+    document: RustDocument,
+  ) => {
     if (document.opened) {
       target.postMessage({
         jsonrpc: "2.0",
@@ -118,7 +130,7 @@ export function createRustLanguageWorkerClient(
     }, delay);
   };
 
-  const failWorker = (failedWorker?: Worker) => {
+  const failWorker = (failedWorker?: RustLanguageWorkerEndpoint) => {
     if (disposed || restartTimeout) return;
     if (failedWorker && worker !== failedWorker) return;
 
@@ -133,7 +145,7 @@ export function createRustLanguageWorkerClient(
     scheduleRestart();
   };
 
-  const startHeartbeat = (activeWorker: Worker) => {
+  const startHeartbeat = (activeWorker: RustLanguageWorkerEndpoint) => {
     heartbeatInterval = setInterval(() => {
       if (pendingHeartbeatId !== null) {
         failWorker(activeWorker);
@@ -163,7 +175,7 @@ export function createRustLanguageWorkerClient(
   function startWorker() {
     if (disposed) return;
 
-    let nextWorker: Worker;
+    let nextWorker: RustLanguageWorkerEndpoint;
     try {
       nextWorker = createWorker();
     } catch {
