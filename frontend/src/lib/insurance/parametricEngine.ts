@@ -221,31 +221,31 @@ export function calculateSpi(
   if (spiValue <= -2.0) {
     category = "Extreme Drought";
     colorClass = "text-rose-400 bg-rose-950/70 border-rose-600";
-    description: "Catastrophic crop failure risk; emergency parametric payout active.";
+    description = "Catastrophic crop failure risk; emergency parametric payout active.";
   } else if (spiValue <= -1.5) {
     category = "Severe Drought";
     colorClass = "text-amber-400 bg-amber-950/70 border-amber-600";
-    description: "High drought stress; crop yield reduction imminent.";
+    description = "High drought stress; crop yield reduction imminent.";
   } else if (spiValue <= -1.0) {
     category = "Moderate Drought";
     colorClass = "text-yellow-400 bg-yellow-950/60 border-yellow-600";
-    description: "Deficit soil moisture; heightened monitoring underway.";
+    description = "Deficit soil moisture; heightened monitoring underway.";
   } else if (spiValue < 1.0) {
     category = "Near Normal";
     colorClass = "text-emerald-400 bg-emerald-950/60 border-emerald-600";
-    description: "Optimal moisture balance for healthy crop maturation.";
+    description = "Optimal moisture balance for healthy crop maturation.";
   } else if (spiValue < 1.5) {
     category = "Moderately Wet";
     colorClass = "text-sky-400 bg-sky-950/60 border-sky-600";
-    description: "Elevated soil water retention; healthy growth.";
+    description = "Elevated soil water retention; healthy growth.";
   } else if (spiValue < 2.0) {
     category = "Very Wet";
     colorClass = "text-blue-400 bg-blue-950/70 border-blue-600";
-    description: "Heavy moisture levels; potential for localized waterlogging.";
+    description = "Heavy moisture levels; potential for localized waterlogging.";
   } else {
     category = "Extremely Wet";
     colorClass = "text-indigo-400 bg-indigo-950/70 border-indigo-600";
-    description: "Flooding threshold breached; agricultural submergence claim triggered.";
+    description = "Flooding threshold breached; agricultural submergence claim triggered.";
   }
 
   return { spiValue, category, colorClass, description };
@@ -302,7 +302,7 @@ export function evaluateParametricTrigger(
     triggerType,
     simulatedRainfallMm,
     droughtThresholdMm: droughtThreshold,
-    floodThresholdMm,
+    floodThresholdMm: floodThreshold,
     deficitOrExcessMm,
     payoutPercentage,
     payoutAmount,

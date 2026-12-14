@@ -97,7 +97,7 @@ export function buildAstFromJson(
   path = "root",
   totalBytes = 0,
 ): AstNode {
-  let inferredType = typeof data;
+  let inferredType: string = typeof data;
   if (data === null) inferredType = "null";
   else if (Array.isArray(data)) inferredType = "array";
   else if (typeof data === "bigint") inferredType = "i128 / u64";
@@ -209,7 +209,7 @@ export function decodeXdrPayload(
           try {
             nativeVal = scValToNative(scval);
           } catch {
-            nativeVal = { arm: scval.switch().name, raw: scval.toJSON() };
+            nativeVal = { arm: scval.switch().name, raw: (scval as any).toJSON() };
           }
           break;
         }

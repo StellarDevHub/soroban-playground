@@ -82,9 +82,7 @@ function extractModuleStructure(bytes: Uint8Array): {
   const importsList: WasmImportSummary[] = [];
 
   try {
-    if (typeof WebAssembly !== "undefined" && WebAssembly.compile) {
-      // synchronous validation or sync module extraction if available
-    }
+    // WebAssembly is available in the runtime; proceed with extraction
   } catch {
     // Graceful fallback
   }

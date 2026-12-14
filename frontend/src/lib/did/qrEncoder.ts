@@ -105,8 +105,8 @@ export function generateQrSvg(
   const { version, ecLevel } = pickVersion(bytes.length);
   const bits = buildDataBits(bytes, version, ecLevel);
   const withEcc = appendEcc(bits, version, ecLevel);
-  const { matrix, size: modules } = placeModules(withEcc, version);
-  const masked = applyBestMask(matrix, modules, version, ecLevel);
+  const { matrix, reserved, size: modules } = placeModules(withEcc, version);
+  const masked = applyBestMask(matrix, reserved, modules, ecLevel);
 
   const totalModules = modules + quietZone * 2;
   const cellSize = Math.floor((opts.size ?? 256) / totalModules);
@@ -264,7 +264,7 @@ function assertIsVp(value: unknown): asserts value is VerifiablePresentation {
 
 type EcLevel = "L" | "M" | "Q" | "H";
 
-/** Total codewords and ECC codewords per block for versions 1-10 at level M */
+/** Total codewords and ECC codewords per block for versions 1-40 at level M */
 const EC_TABLE: Record<
   number,
   { totalData: number; ecPerBlock: number; blocks: number }
@@ -279,17 +279,86 @@ const EC_TABLE: Record<
   8:  { totalData: 154, ecPerBlock: 22, blocks: 4 },
   9:  { totalData: 182, ecPerBlock: 22, blocks: 5 },
   10: { totalData: 216, ecPerBlock: 26, blocks: 6 },
+  11: { totalData: 236, ecPerBlock: 18, blocks: 7 },
+  12: { totalData: 272, ecPerBlock: 20, blocks: 7 },
+  13: { totalData: 308, ecPerBlock: 24, blocks: 7 },
+  14: { totalData: 346, ecPerBlock: 28, blocks: 7 },
+  15: { totalData: 388, ecPerBlock: 30, blocks: 8 },
+  16: { totalData: 434, ecPerBlock: 32, blocks: 8 },
+  17: { totalData: 484, ecPerBlock: 34, blocks: 8 },
+  18: { totalData: 542, ecPerBlock: 36, blocks: 9 },
+  19: { totalData: 605, ecPerBlock: 38, blocks: 9 },
+  20: { totalData: 674, ecPerBlock: 40, blocks: 9 },
+  21: { totalData: 750, ecPerBlock: 44, blocks: 9 },
+  22: { totalData: 836, ecPerBlock: 46, blocks: 10 },
+  23: { totalData: 928, ecPerBlock: 48, blocks: 10 },
+  24: { totalData: 1024, ecPerBlock: 50, blocks: 10 },
+  25: { totalData: 1128, ecPerBlock: 54, blocks: 10 },
+  26: { totalData: 1240, ecPerBlock: 58, blocks: 10 },
+  27: { totalData: 1370, ecPerBlock: 60, blocks: 11 },
+  28: { totalData: 1516, ecPerBlock: 64, blocks: 11 },
+  29: { totalData: 1670, ecPerBlock: 68, blocks: 11 },
+  30: { totalData: 1852, ecPerBlock: 72, blocks: 11 },
+  31: { totalData: 2044, ecPerBlock: 76, blocks: 12 },
+  32: { totalData: 2264, ecPerBlock: 80, blocks: 12 },
+  33: { totalData: 2492, ecPerBlock: 84, blocks: 12 },
+  34: { totalData: 2738, ecPerBlock: 88, blocks: 12 },
+  35: { totalData: 3002, ecPerBlock: 90, blocks: 12 },
+  36: { totalData: 3288, ecPerBlock: 96, blocks: 12 },
+  37: { totalData: 3592, ecPerBlock: 100, blocks: 13 },
+  38: { totalData: 3914, ecPerBlock: 104, blocks: 13 },
+  39: { totalData: 4256, ecPerBlock: 108, blocks: 13 },
+  40: { totalData: 4616, ecPerBlock: 112, blocks: 13 },
 };
 
-/** Byte-mode data capacity in characters for version 1-10, level M */
+/** Byte-mode data capacity in characters for version 1-40, level M */
 const BYTE_CAPACITY_M: Record<number, number> = {
-  1: 14, 2: 26, 3: 42, 4: 62, 5: 84, 6: 106, 7: 122, 8: 152, 9: 180, 10: 213,
+  1: 14,
+  2: 26,
+  3: 42,
+  4: 62,
+  5: 84,
+  6: 106,
+  7: 122,
+  8: 152,
+  9: 180,
+  10: 213,
+  11: 237,
+  12: 271,
+  13: 305,
+  14: 347,
+  15: 385,
+  16: 437,
+  17: 485,
+  18: 542,
+  19: 607,
+  20: 682,
+  21: 765,
+  22: 857,
+  23: 960,
+  24: 1063,
+  25: 1194,
+  26: 1334,
+  27: 1482,
+  28: 1641,
+  29: 1821,
+  30: 2010,
+  31: 2221,
+  32: 2451,
+  33: 2681,
+  34: 2932,
+  35: 3192,
+  36: 3462,
+  37: 3751,
+  38: 4060,
+  39: 4389,
+  40: 4737,
 };
 
 function pickVersion(
   byteLen: number
 ): { version: number; ecLevel: EcLevel } {
-  for (let v = 1; v <= 10; v++) {
+  for (let v = 1; v <= 40; v++) {
     if (BYTE_CAPACITY_M[v] >= byteLen) {
       return { version: v, ecLevel: "M" };
     }
@@ -480,7 +549,7 @@ const ALIGN_POS: Record<number, number[]> = {
 function placeModules(
   codewords: number[],
   version: number
-): { matrix: Matrix; size: number } {
+): { matrix: Matrix; reserved: Matrix; size: number } {
   const size = version * 4 + 17;
   const mat = makeMatrix(size);
   const reserved = makeMatrix(size); // tracks non-data modules
@@ -500,7 +569,7 @@ function placeModules(
   const bits = codewordsToBits(codewords);
   placeDataBits(mat, reserved, bits, size);
 
-  return { matrix: mat, size };
+  return { matrix: mat, reserved, size };
 }
 
 function setModule(
