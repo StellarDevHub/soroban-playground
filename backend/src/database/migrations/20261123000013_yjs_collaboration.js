@@ -18,7 +18,10 @@ export async function up(knex) {
       table.text('update_data').notNullable();
       table.text('state_vector').notNullable().defaultTo('');
       table.timestamp('created_at').defaultTo(knex.fn.now());
-      table.index(['project_id', 'document_id', 'id'], 'idx_yjs_document_updates_room');
+      table.index(
+        ['project_id', 'document_id', 'id'],
+        'idx_yjs_document_updates_room'
+      );
     });
   }
 

@@ -3,11 +3,7 @@
 
 import contractEventIndexer from '../services/contractEventIndexer.js';
 
-import {
-  JobError,
-  NonRetryableJobError,
-  toBullMqError,
-} from './jobErrors.js';
+import { JobError, NonRetryableJobError, toBullMqError } from './jobErrors.js';
 
 /**
  * Sandboxed processor for contract event indexing.

@@ -63,10 +63,13 @@ function safeStringify(payload) {
 function broadcastLocal(message) {
   if (!message) return;
   let payload = null;
-  try { payload = typeof message === 'string' ? JSON.parse(message) : null; } catch (_) {}
+  try {
+    payload = typeof message === 'string' ? JSON.parse(message) : null;
+  } catch (_) {}
   for (const socket of clients) {
     if (payload?.type === 'collaboration-yjs-update') {
-      if (String(socket.projectId) === String(payload.projectId)) safeSend(socket, message);
+      if (String(socket.projectId) === String(payload.projectId))
+        safeSend(socket, message);
       continue;
     }
     safeSend(socket, message);
@@ -285,7 +288,9 @@ export function setupWebSocketServer(httpServer) {
           payload.type === 'collaboration-cursor'
         ) {
           socket.docId = payload.docId || 'default-doc';
-          socket.projectId = payload.projectId ? String(payload.projectId) : null;
+          socket.projectId = payload.projectId
+            ? String(payload.projectId)
+            : null;
           if (payload.user) {
             socket.collaboratorName = payload.user.name;
             socket.collaboratorColor = payload.user.color;

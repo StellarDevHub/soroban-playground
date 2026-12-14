@@ -226,12 +226,10 @@ describe('deployService', () => {
     const firstChild = createChildProcess();
     const secondChild = createChildProcess();
 
-    mockSpawn
-      .mockReturnValueOnce(firstChild)
-      .mockImplementationOnce(() => {
-        queueSuccessfulClose(secondChild, 'E'.repeat(56));
-        return secondChild;
-      });
+    mockSpawn.mockReturnValueOnce(firstChild).mockImplementationOnce(() => {
+      queueSuccessfulClose(secondChild, 'E'.repeat(56));
+      return secondChild;
+    });
 
     let feeCalls = 0;
     const mockFetch = jest.fn().mockImplementation(async () => {

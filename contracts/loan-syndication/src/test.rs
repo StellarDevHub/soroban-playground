@@ -510,9 +510,7 @@ fn collateral_is_held_by_the_contract() {
     let fixture = setup();
     assert_eq!(fixture.collateral_client.balance(&fixture.borrower), 0);
     assert_eq!(
-        fixture
-            .collateral_client
-            .balance(&fixture.client.address),
+        fixture.collateral_client.balance(&fixture.client.address),
         500
     );
 }

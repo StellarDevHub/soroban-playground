@@ -15,7 +15,7 @@ import type {
   SpiAnalysis,
   SpiCategory,
 } from "../../types/insurance";
-import { calculateBoundingBox, calculateCentroid } from "./geoProjection";
+import { calculateBoundingBox, calculateCentroid } from "./geoProjection.ts";
 
 export const SOROBAN_INSURANCE_CONTRACT_ID =
   "CA4M4X7QZLPF7X67BQLZ7R2E46WJ6NV9XPQ3M5T6K7D2Z9Y1N4B8V2W9";

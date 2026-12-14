@@ -294,7 +294,6 @@ app.use(chaosInjector);
 // surfaces the trace ID at the HTTP layer.
 app.use(tracePropagationMiddleware());
 
-
 // Latency tracking middleware
 app.use((req, res, next) => {
   const start = process.hrtime();

@@ -2,6 +2,12 @@ import { renderHook, act } from "@testing-library/react";
 import { useTransactionTracker } from "../../hooks/useTransactionTracker";
 
 describe("useTransactionTracker", () => {
+  beforeEach(() => {
+    // The hook persists transactions to localStorage and rehydrates on mount,
+    // so state from a previous test would otherwise leak into the next one.
+    localStorage.clear();
+  });
+
   it("returns a unique id for each addTx call", () => {
     const { result } = renderHook(() => useTransactionTracker());
 

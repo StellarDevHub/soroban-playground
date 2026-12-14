@@ -7,7 +7,7 @@ import {
   stroopToXlm,
   xlmToStroop,
   STROOPS_PER_XLM,
-} from "../../utils/formatters";
+} from "../../utils/formatters.ts";
 
 test("stroopToXlm: exact conversions across denominations", () => {
   assert.strictEqual(stroopToXlm(10000000n), "1.0000000");

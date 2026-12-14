@@ -143,12 +143,38 @@ export function scanContractSecurity(sourceCode: string): SecurityAuditReport {
         label: "Inject extend_ttl() safety renewal",
         description: "Adds storage extend_ttl call after persistent storage mutation.",
         apply: (code) => {
-          const match = /(\w+)\.storage\(\)\.persistent\(\)\.set\(([^)]+)\);/.exec(code);
-          if (!match) return code;
-          const [fullMatch, envName, args] = match;
-          const firstArg = args.split(",")[0]?.trim() || "&key";
+          // Find the persistent().set(...) call and scan to its matching
+          // close paren: the arguments routinely contain nested calls like
+          // &(balance.checked_sub(amount).expect(...)), which a [^)]+ regex
+          // cannot match.
+          const marker = ".storage().persistent().set(";
+          const markerIdx = code.indexOf(marker);
+          if (markerIdx === -1) return code;
+          const envName = /(\w+)$/.exec(code.slice(0, markerIdx))?.[1] ?? "env";
+          const argsStart = markerIdx + marker.length;
+          let depth = 1;
+          let i = argsStart;
+          while (i < code.length && depth > 0) {
+            if (code[i] === "(") depth += 1;
+            else if (code[i] === ")") depth -= 1;
+            i += 1;
+          }
+          if (depth !== 0 || code[i] !== ";") return code;
+          const args = code.slice(argsStart, i - 1);
+          let argDepth = 0;
+          let cut = args.length;
+          for (let j = 0; j < args.length; j += 1) {
+            const ch = args[j];
+            if (ch === "(" || ch === "[") argDepth += 1;
+            else if (ch === ")" || ch === "]") argDepth -= 1;
+            else if (ch === "," && argDepth === 0) {
+              cut = j;
+              break;
+            }
+          }
+          const firstArg = args.slice(0, cut).trim() || "&key";
           const extension = `\n        ${envName}.storage().persistent().extend_ttl(${firstArg}, 100, 1000);`;
-          return code.replace(fullMatch, `${fullMatch}${extension}`);
+          return code.slice(0, i + 1) + extension + code.slice(i + 1);
         },
       },
     });

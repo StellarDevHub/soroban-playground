@@ -139,10 +139,7 @@ export const resolvers = {
             ? project.creatorId
             : project.creator_id;
 
-        if (
-          context.user.role !== 'admin' &&
-          creatorId !== context.user.id
-        ) {
+        if (context.user.role !== 'admin' && creatorId !== context.user.id) {
           throw new Error('Forbidden: You do not own this project');
         }
 

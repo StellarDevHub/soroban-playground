@@ -240,7 +240,8 @@ pub fn enqueue_order(env: &Env, order: &Order) {
         }
     }
 
-    let nodes = vec![&env,
+    let nodes = vec![
+        &env,
         BucketNode {
             order_id: order.id,
             remaining: order.remaining,
@@ -306,7 +307,8 @@ pub fn unlink_order(env: &Env, order: &Order) {
     }
 
     if level.head_idx == NULL_IDX {
-        let prev_exists = level.prev_price != 0 && get_price_level(env, side, level.prev_price).is_some();
+        let prev_exists =
+            level.prev_price != 0 && get_price_level(env, side, level.prev_price).is_some();
         if prev_exists {
             if let Some(mut prev_lvl) = get_price_level(env, side, level.prev_price) {
                 prev_lvl.next_price = level.next_price;

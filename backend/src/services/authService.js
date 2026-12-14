@@ -124,7 +124,8 @@ class AuthService {
   async blacklistAccessToken(jti, exp) {
     const value = Number(exp);
     const now = Math.floor(Date.now() / 1000);
-    const ttl = value > 1_000_000_000 ? Math.floor(value - now) : Math.floor(value);
+    const ttl =
+      value > 1_000_000_000 ? Math.floor(value - now) : Math.floor(value);
     if (!jti || ttl <= 0) return;
     await jwtRevocationService.revokeJti(jti, exp);
     // Backward-compatible key for existing consumers/tests.

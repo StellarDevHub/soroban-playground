@@ -105,14 +105,18 @@ function buildCoseKey(x: Uint8Array, y: Uint8Array): Uint8Array {
     if (n <= 255) return [0x18, n];
     return [0x19, (n >> 8) & 0xff, n & 0xff];
   }
-  function cborNeg(n: number): number[] {
-    // Negative integers: major type 1 (0x20 | ...), value is -1 - n
-    const v = -1 - n;
+  function cborNeg(magnitude: number): number[] {
+    // Call sites pass the magnitude (cborNeg(7) encodes -7), so the CBOR
+    // argument is magnitude - 1: value = -1 - argument.
+    const v = magnitude - 1;
     if (v <= 23) return [0x20 | v];
     return [0x38, v];
   }
   function cborBytes(bytes: Uint8Array): number[] {
-    return [0x40 | bytes.length, ...bytes];
+    // Byte strings longer than 23 bytes need the one-byte length form
+    // (0x58 || len); 0x40 | 32 would decode as a text string header.
+    if (bytes.length <= 23) return [0x40 | bytes.length, ...bytes];
+    return [0x58, bytes.length, ...bytes];
   }
 
   const pairs: number[] = [
@@ -753,7 +757,8 @@ describe("PasskeyAdapter — signing handshake (simulated TouchID / FaceID)", ()
     });
 
     Object.defineProperty(global.navigator, "credentials", {
-      value: { get: jest.fn() },
+      // isAvailable() requires both create (registration) and get (signing).
+      value: { get: jest.fn(), create: jest.fn() },
       configurable: true,
     });
   });

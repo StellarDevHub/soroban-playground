@@ -165,7 +165,7 @@ export function createSpotlightSearchIndex(
       }
 
       return rankSpotlightActions(
-        [...candidates].sort((a, b) => a - b).map((index) => actions[index]),
+        [...(candidates ?? [])].sort((a, b) => a - b).map((index) => actions[index]),
         query,
         options,
       );

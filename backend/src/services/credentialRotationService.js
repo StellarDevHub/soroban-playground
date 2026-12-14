@@ -56,7 +56,9 @@ export class KmsKekProvider {
    */
   constructor({ provider, client, keyId } = {}) {
     if (!['aws', 'gcp', 'vault'].includes(provider)) {
-      throw new TypeError('KmsKekProvider: provider must be aws, gcp, or vault');
+      throw new TypeError(
+        'KmsKekProvider: provider must be aws, gcp, or vault'
+      );
     }
     if (!client) throw new TypeError('KmsKekProvider: client is required');
     if (!isValidCredential(keyId)) {
@@ -71,7 +73,7 @@ export class KmsKekProvider {
     if (this.provider === 'aws') {
       const { EncryptCommand } = await import('@aws-sdk/client-kms');
       const res = await this.client.send(
-        new EncryptCommand({ KeyId: this.keyId, Plaintext: dek }),
+        new EncryptCommand({ KeyId: this.keyId, Plaintext: dek })
       );
       return Buffer.from(res.CiphertextBlob);
     }
@@ -93,7 +95,7 @@ export class KmsKekProvider {
     if (this.provider === 'aws') {
       const { DecryptCommand } = await import('@aws-sdk/client-kms');
       const res = await this.client.send(
-        new DecryptCommand({ KeyId: this.keyId, CiphertextBlob: blob }),
+        new DecryptCommand({ KeyId: this.keyId, CiphertextBlob: blob })
       );
       return Buffer.from(res.Plaintext);
     }
@@ -113,7 +115,9 @@ export class KmsKekProvider {
   async rotateKek() {
     if (this.provider === 'aws') {
       const { EnableKeyRotationCommand } = await import('@aws-sdk/client-kms');
-      await this.client.send(new EnableKeyRotationCommand({ KeyId: this.keyId }));
+      await this.client.send(
+        new EnableKeyRotationCommand({ KeyId: this.keyId })
+      );
       return;
     }
     if (this.provider === 'gcp') {
@@ -158,7 +162,9 @@ export class CredentialRotationService {
     initial,
   } = {}) {
     if (!kekProvider || typeof kekProvider.wrap !== 'function') {
-      throw new TypeError('configure: a KmsKekProvider (kekProvider) is required');
+      throw new TypeError(
+        'configure: a KmsKekProvider (kekProvider) is required'
+      );
     }
     this.kek = kekProvider;
     this.sourceFile = sourceFile || null;
@@ -389,7 +395,10 @@ export class CredentialRotationService {
 
     const updates = {};
     for (const [name, value] of Object.entries(parsed)) {
-      if (isValidCredential(value) && (await this.getCredential(name)) !== value) {
+      if (
+        isValidCredential(value) &&
+        (await this.getCredential(name)) !== value
+      ) {
         updates[name] = value;
       }
     }

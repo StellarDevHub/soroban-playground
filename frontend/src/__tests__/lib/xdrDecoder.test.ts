@@ -44,7 +44,8 @@ describe("xdrDecoder engine", () => {
 
   describe("decodeXdrPayload", () => {
     it("accurately decodes ScVal Symbol", () => {
-      const result = decodeXdrPayload("AAAAEAAAAAVoZWxsbw==", "ScVal");
+      // Canonical ScVal.scvSymbol("hello") encoding (discriminant 19).
+      const result = decodeXdrPayload("AAAADwAAAAVoZWxsbwAAAA==", "ScVal");
       expect(result.type).toBe("ScVal");
       expect(result.error).toBeUndefined();
       expect(result.astRoot).toBeDefined();
@@ -59,8 +60,9 @@ describe("xdrDecoder engine", () => {
     });
 
     it("decodes LedgerEntryData structure", () => {
-      // LedgerKey or LedgerEntryData test
-      const ledgerXdr = "AAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAEAAAAEaW5pdAAAAA==";
+      // LedgerEntryData.contractData entry (key = Symbol("init")), generated
+      // with @stellar/stellar-sdk so the discriminants are valid.
+      const ledgerXdr = "AAAABgAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAABGluaXQAAAABAAAAAQ==";
       const result = decodeXdrPayload(ledgerXdr, "Auto");
       expect(result.error).toBeUndefined();
       expect(result.rawBytes.length).toBeGreaterThan(0);

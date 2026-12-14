@@ -72,13 +72,29 @@ function validateEntry(entry) {
 async function applySyncEntry(db, entry) {
   const { table, record_id, operation, payload, client_timestamp } = entry;
 
-  if (table === 'yjs_document_updates' && payload?.project_id && payload?.document_id && payload?.update_data) {
+  if (
+    table === 'yjs_document_updates' &&
+    payload?.project_id &&
+    payload?.document_id &&
+    payload?.update_data
+  ) {
     const { applyYjsUpdate } = await import('./yjsDocumentService.js');
-    await applyYjsUpdate(payload.project_id, payload.document_id, payload.update_data);
+    await applyYjsUpdate(
+      payload.project_id,
+      payload.document_id,
+      payload.update_data
+    );
     await db.run(
       `INSERT INTO sync_logs (table_name, record_id, operation, payload, client_timestamp, status)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [table, record_id, operation, JSON.stringify(payload), client_timestamp, SYNC_STATUS.APPLIED]
+      [
+        table,
+        record_id,
+        operation,
+        JSON.stringify(payload),
+        client_timestamp,
+        SYNC_STATUS.APPLIED,
+      ]
     );
     return 'applied';
   }
@@ -131,7 +147,12 @@ async function applySyncEntry(db, entry) {
 }
 
 // Allowlist of tables that can be mutated via sync to prevent arbitrary table writes.
-const SYNCABLE_TABLES = new Set(['favorites', 'feature_flags', 'sync_logs', 'yjs_document_updates']);
+const SYNCABLE_TABLES = new Set([
+  'favorites',
+  'feature_flags',
+  'sync_logs',
+  'yjs_document_updates',
+]);
 
 function assertSyncable(table) {
   if (!SYNCABLE_TABLES.has(table)) {

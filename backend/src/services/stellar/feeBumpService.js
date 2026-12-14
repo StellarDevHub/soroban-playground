@@ -203,7 +203,8 @@ export function createFeeBumpTransaction({
   }
 
   const innerFee = parsePositiveInt(resolvedInner.fee) || DEFAULT_BASE_FEE;
-  const requestedFee = parsePositiveInt(newBaseFee) || innerFee + DEFAULT_BASE_FEE;
+  const requestedFee =
+    parsePositiveInt(newBaseFee) || innerFee + DEFAULT_BASE_FEE;
   const effectiveFee = Math.max(requestedFee, innerFee + 1);
 
   const feeBumpTransaction = TransactionBuilder.buildFeeBumpTransaction(
@@ -274,7 +275,8 @@ async function defaultSubmitTransaction(
   const payload = await response.json();
   if (!response.ok) {
     const err = new Error(
-      payload?.title || `Horizon transaction submission failed (${response.status})`
+      payload?.title ||
+        `Horizon transaction submission failed (${response.status})`
     );
     err.status = response.status;
     err.response = payload;

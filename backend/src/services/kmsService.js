@@ -84,7 +84,10 @@ function decryptWithDek(dek, envelope) {
 export class LocalMasterKeyProvider {
   constructor(masterKey = process.env.KMS_LOCAL_MASTER_KEY) {
     const material = masterKey || crypto.randomBytes(32).toString('hex');
-    const salt = crypto.createHash('sha256').update('kms-local-kek-v1').digest();
+    const salt = crypto
+      .createHash('sha256')
+      .update('kms-local-kek-v1')
+      .digest();
     this.key = crypto.scryptSync(String(material), salt, 32);
     this.keyVersion = 'local-v1';
     this.name = 'local';

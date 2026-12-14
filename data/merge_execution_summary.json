@@ -1,0 +1,538 @@
+{
+  "merged": [
+    [
+      2228,
+      1986
+    ],
+    [
+      2225,
+      2056
+    ],
+    [
+      2224,
+      1946
+    ],
+    [
+      2223,
+      2046
+    ],
+    [
+      2221,
+      2037
+    ],
+    [
+      2220,
+      2031
+    ],
+    [
+      2219,
+      2051
+    ],
+    [
+      2218,
+      1957
+    ],
+    [
+      2217,
+      2039
+    ],
+    [
+      2216,
+      2057
+    ],
+    [
+      2215,
+      2055
+    ],
+    [
+      2214,
+      2035
+    ],
+    [
+      2212,
+      2011
+    ],
+    [
+      2211,
+      2002
+    ],
+    [
+      2210,
+      2003
+    ],
+    [
+      2208,
+      2065
+    ],
+    [
+      2207,
+      2019
+    ],
+    [
+      2205,
+      2040
+    ],
+    [
+      2204,
+      1984
+    ],
+    [
+      2203,
+      2047
+    ],
+    [
+      2201,
+      2058
+    ],
+    [
+      2200,
+      2049
+    ],
+    [
+      2199,
+      2038
+    ],
+    [
+      2198,
+      2023
+    ],
+    [
+      2197,
+      2075
+    ],
+    [
+      2196,
+      2007
+    ],
+    [
+      2195,
+      1947
+    ],
+    [
+      2193,
+      2004
+    ],
+    [
+      2192,
+      2041
+    ],
+    [
+      2191,
+      1950
+    ],
+    [
+      2190,
+      2079
+    ],
+    [
+      2189,
+      2012
+    ],
+    [
+      2188,
+      1996
+    ],
+    [
+      2187,
+      2062
+    ],
+    [
+      2186,
+      1997
+    ],
+    [
+      2184,
+      2036
+    ],
+    [
+      2183,
+      2063
+    ],
+    [
+      2182,
+      2016
+    ],
+    [
+      2181,
+      2054
+    ],
+    [
+      2180,
+      2048
+    ],
+    [
+      2179,
+      2015
+    ],
+    [
+      2176,
+      2053
+    ],
+    [
+      2175,
+      2059
+    ],
+    [
+      2174,
+      2005
+    ],
+    [
+      2172,
+      2026
+    ],
+    [
+      2170,
+      2027
+    ],
+    [
+      2168,
+      2030
+    ],
+    [
+      2164,
+      2028
+    ],
+    [
+      2163,
+      2008
+    ],
+    [
+      2160,
+      2014
+    ],
+    [
+      2157,
+      1977
+    ],
+    [
+      2154,
+      1948
+    ],
+    [
+      2153,
+      1978
+    ],
+    [
+      2152,
+      1989
+    ],
+    [
+      2151,
+      1965
+    ],
+    [
+      2150,
+      1969
+    ],
+    [
+      2149,
+      1960
+    ],
+    [
+      2147,
+      1971
+    ],
+    [
+      2146,
+      2001
+    ],
+    [
+      2145,
+      1966
+    ],
+    [
+      2143,
+      1963
+    ],
+    [
+      2142,
+      1975
+    ],
+    [
+      2141,
+      1985
+    ],
+    [
+      2140,
+      1983
+    ],
+    [
+      2137,
+      1967
+    ],
+    [
+      2136,
+      1958
+    ],
+    [
+      2135,
+      1944
+    ],
+    [
+      2134,
+      1951
+    ],
+    [
+      2133,
+      1945
+    ],
+    [
+      2132,
+      1956
+    ],
+    [
+      2131,
+      1995
+    ],
+    [
+      2130,
+      1981
+    ],
+    [
+      2129,
+      1953
+    ],
+    [
+      2128,
+      1993
+    ],
+    [
+      2126,
+      1968
+    ],
+    [
+      2125,
+      1979
+    ],
+    [
+      2124,
+      1999
+    ],
+    [
+      2122,
+      1972
+    ],
+    [
+      2121,
+      1964
+    ],
+    [
+      2120,
+      1962
+    ],
+    [
+      2118,
+      1949
+    ],
+    [
+      2117,
+      1961
+    ],
+    [
+      2115,
+      2044
+    ],
+    [
+      2114,
+      2045
+    ],
+    [
+      2110,
+      2060
+    ],
+    [
+      2107,
+      2050
+    ],
+    [
+      2105,
+      2037
+    ],
+    [
+      2103,
+      2051
+    ],
+    [
+      2100,
+      2071
+    ],
+    [
+      2098,
+      2077
+    ],
+    [
+      2096,
+      2064
+    ],
+    [
+      2093,
+      2073
+    ],
+    [
+      2090,
+      2066
+    ],
+    [
+      2089,
+      2069
+    ],
+    [
+      2088,
+      2070
+    ],
+    [
+      2086,
+      2076
+    ],
+    [
+      2085,
+      2072
+    ],
+    [
+      2084,
+      2067
+    ],
+    [
+      2082,
+      2053
+    ],
+    [
+      1930,
+      null
+    ]
+  ],
+  "conflicted": [
+    [
+      2202,
+      "fix(network): live RPC latency and cache-safe netw",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2185,
+      "feat(frontend): double-buffered WASM memory heatma",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2177,
+      "feat(frontend): virtualize asset gallery images",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2173,
+      "fix: migrate Next.js 16 middleware to proxy conven",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2171,
+      "fix(frontend): isolate node native addons from bro",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2148,
+      "fix: correct crypto import typo in signature valid",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2127,
+      "fix(queues): classify BullMQ job errors, route poi",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2116,
+      "feat(security): unified application error handling",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2113,
+      "[FRONTEND-277] Multi-Tab Code Editor State Preserv",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2112,
+      "[FRONTEND-276] feat: Real-Time Gas and Resource Fo",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2111,
+      "[FRONTEND-287] feat: Synthetic Assets Mint and Bur",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2109,
+      "[FRONTEND-285] feat: Concentrated Liquidity Imperm",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2108,
+      "feat(bridge): multi-hop cross-chain transfer statu",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2106,
+      "feat(vesting): token vesting schedule visualizer w",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2102,
+      "feat(dex): 60fps high-dpi orderbook depth chart wi",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2101,
+      "feat(prediction): parimutuel prediction market odd",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2099,
+      "feat(formatter): web worker rust code formatter wi",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2097,
+      "feat(network): network switcher with live rpc late",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2095,
+      "feat(did): decentralized identity credential card ",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2094,
+      "feat(profiler): wasm heap memory profiler with dyn",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2092,
+      "feat(wasm): interactive wasm disassembly side-by-s",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2091,
+      "feat(deploy): automated contract deployment wizard",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2087,
+      "feat(verification): contract verification status b",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2083,
+      "fix: [FRONTEND-265] Stellar Wallets Kit Finite Sta",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ],
+    [
+      2081,
+      "feat(frontend): add production error boundary with",
+      "GraphQL: Pull Request has merge conflicts (mergePullRequest)"
+    ]
+  ],
+  "failed": [
+    [
+      2144,
+      "Updated files",
+      "From https://github.com/StellarDevHub/soroban-playground\n * branch              main       -> FETCH_HEAD\n   d1f15410..78bba5bb  main       -> origin/main\nhint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"\nfatal: Not possible to fast-forward, aborting.\n! warning: not possible to fast-forward to: \"main\"\nfailed to delete local branch main: failed to run git: error: cannot delete branch 'main' used by worktree at '/Users/mac/Documents/DripsMaitainer/soroban-playground'"
+    ]
+  ]
+}

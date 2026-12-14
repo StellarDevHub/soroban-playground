@@ -594,7 +594,9 @@ fn test_multi_oracle_consensus_with_iqr_outlier_trimming() {
             .unwrap();
     }
 
-    let consensus = client.finalize_epoch_consensus(&station_id, &epoch).unwrap();
+    let consensus = client
+        .finalize_epoch_consensus(&station_id, &epoch)
+        .unwrap();
     assert_eq!(consensus.station_id, station_id);
     assert_eq!(consensus.total_reports, 5);
     // IQR trimming removes the 9999 mm outlier!
@@ -620,8 +622,12 @@ fn test_network_partition_prevents_premature_consensus() {
     let epoch = env.ledger().timestamp();
 
     // Only 2 of 4 reports arrive due to network partition
-    client.report_weather(&src1, &station_id, &45, &epoch).unwrap();
-    client.report_weather(&src2, &station_id, &46, &epoch).unwrap();
+    client
+        .report_weather(&src1, &station_id, &45, &epoch)
+        .unwrap();
+    client
+        .report_weather(&src2, &station_id, &46, &epoch)
+        .unwrap();
 
     let err = client
         .finalize_epoch_consensus(&station_id, &epoch)

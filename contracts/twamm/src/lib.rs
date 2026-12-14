@@ -351,16 +351,27 @@ impl TwammContract {
                     let c_half = c / 2;
                     let y_denominator = fp_mul_checked(2 * SCALE, fp_mul_checked(sqrt_k, c)?)?;
                     let y_part = fp_div_checked(y, y_denominator)?;
-                    let x_adjustment = fp_mul_checked(one_minus_e, c_half.checked_sub(y_part).ok_or(Error::Overflow)?)?;
-                    let bracket_x = x_over_sqrtk.checked_add(x_adjustment).ok_or(Error::Overflow)?;
+                    let x_adjustment = fp_mul_checked(
+                        one_minus_e,
+                        c_half.checked_sub(y_part).ok_or(Error::Overflow)?,
+                    )?;
+                    let bracket_x = x_over_sqrtk
+                        .checked_add(x_adjustment)
+                        .ok_or(Error::Overflow)?;
                     let new_x = fp_mul_checked(fp_div_checked(sqrt_k, c)?, bracket_x)?;
 
                     // Y' = sqrt(k)*c * (y/(sqrt(k)*c) + (1-e)*(1/2 - x*c/(2*sqrt(k))))
                     let y_over_sqrtk_c = fp_div_checked(y, fp_mul_checked(sqrt_k, c)?)?;
                     let half = SCALE / 2;
-                    let xc_part = fp_div_checked(fp_mul_checked(x, c)?, fp_mul_checked(2 * SCALE, sqrt_k)?)?;
-                    let y_adjustment = fp_mul_checked(one_minus_e, half.checked_sub(xc_part).ok_or(Error::Overflow)?)?;
-                    let bracket_y = y_over_sqrtk_c.checked_add(y_adjustment).ok_or(Error::Overflow)?;
+                    let xc_part =
+                        fp_div_checked(fp_mul_checked(x, c)?, fp_mul_checked(2 * SCALE, sqrt_k)?)?;
+                    let y_adjustment = fp_mul_checked(
+                        one_minus_e,
+                        half.checked_sub(xc_part).ok_or(Error::Overflow)?,
+                    )?;
+                    let bracket_y = y_over_sqrtk_c
+                        .checked_add(y_adjustment)
+                        .ok_or(Error::Overflow)?;
                     let new_y = fp_mul_checked(fp_mul_checked(sqrt_k, c)?, bracket_y)?;
 
                     (new_x.max(SCALE), new_y.max(SCALE))
@@ -394,9 +405,13 @@ impl TwammContract {
             {
                 if order.status == OrderStatus::Active && order.end_ledger > current {
                     if order.sell_a {
-                        ra = ra.checked_add(order.rate_per_ledger).ok_or(Error::Overflow)?;
+                        ra = ra
+                            .checked_add(order.rate_per_ledger)
+                            .ok_or(Error::Overflow)?;
                     } else {
-                        rb = rb.checked_add(order.rate_per_ledger).ok_or(Error::Overflow)?;
+                        rb = rb
+                            .checked_add(order.rate_per_ledger)
+                            .ok_or(Error::Overflow)?;
                     }
                 }
             }
@@ -583,7 +598,9 @@ impl TwammContract {
         Self::apply_virtual_orders(&env, &mut pool)?;
 
         let start_ledger = env.ledger().sequence();
-        let end_ledger = start_ledger.checked_add(duration_ledgers).ok_or(Error::Overflow)?;
+        let end_ledger = start_ledger
+            .checked_add(duration_ledgers)
+            .ok_or(Error::Overflow)?;
 
         // Fixed-point rate per ledger.
         let rate_per_ledger = fp_div_checked(amount, duration_ledgers as i128)?;
@@ -604,9 +621,15 @@ impl TwammContract {
 
         // Update aggregate rates incrementally.
         if sell_a {
-            pool.agg_rate_a = pool.agg_rate_a.checked_add(rate_per_ledger).ok_or(Error::Overflow)?;
+            pool.agg_rate_a = pool
+                .agg_rate_a
+                .checked_add(rate_per_ledger)
+                .ok_or(Error::Overflow)?;
         } else {
-            pool.agg_rate_b = pool.agg_rate_b.checked_add(rate_per_ledger).ok_or(Error::Overflow)?;
+            pool.agg_rate_b = pool
+                .agg_rate_b
+                .checked_add(rate_per_ledger)
+                .ok_or(Error::Overflow)?;
         }
         Self::save_pool(&env, &pool);
 
@@ -841,7 +864,9 @@ mod test {
     fn test_submit_order_rejects_duration_below_minimum() {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &1_000_000_000, &1_000_000_000, &30).unwrap();
+        client
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
+            .unwrap();
         let trader = Address::generate(&env);
         assert_eq!(
             client.submit_order(&trader, &true, &100_000, &(MIN_ORDER_DURATION_LEDGERS - 1)),
@@ -869,7 +894,9 @@ mod test {
     fn test_submit_order_rejects_rate_overflow() {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &1_000_000_000, &1_000_000_000, &30).unwrap();
+        client
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
+            .unwrap();
         let trader = Address::generate(&env);
         // The scaled numerator cannot fit in i128 and must fail instead of wrapping.
         assert_eq!(
@@ -882,7 +909,9 @@ mod test {
     fn test_aggregate_rate_overflow_is_rejected() {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &1_000_000_000, &1_000_000_000, &30).unwrap();
+        client
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
+            .unwrap();
         let trader = Address::generate(&env);
         let amount = i128::MAX / SCALE;
 
@@ -901,12 +930,16 @@ mod test {
     fn test_multiple_opposing_orders_keep_balanced_pool_near_spot_price() {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &1_000_000_000, &1_000_000_000, &30).unwrap();
+        client
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
+            .unwrap();
         let trader = Address::generate(&env);
 
         for _ in 0..4 {
             client.submit_order(&trader, &true, &100_000, &100).unwrap();
-            client.submit_order(&trader, &false, &100_000, &100).unwrap();
+            client
+                .submit_order(&trader, &false, &100_000, &100)
+                .unwrap();
         }
 
         env.ledger().with_mut(|ledger| ledger.sequence_number += 50);

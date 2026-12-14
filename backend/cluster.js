@@ -73,7 +73,10 @@ class ClusterManager {
 
   _rollingRestart() {
     if (this.isShuttingDown) return;
-    this._log('Master received SIGHUP. Starting a rolling worker restart.', 'warn');
+    this._log(
+      'Master received SIGHUP. Starting a rolling worker restart.',
+      'warn'
+    );
 
     for (const worker of [...this.workers.values()]) {
       const replacement = this._spawnWorker();

@@ -59,7 +59,7 @@ export function errorHandler(err, req, res, _next) {
   const statusCode =
     Number.isInteger(rawStatus) && rawStatus >= 400 ? rawStatus : 500;
   const isProduction = process.env.NODE_ENV === 'production';
-  const isInternalError = statusCode >= 500;
+  const isInternalError = statusCode >= 500 && statusCode !== 502;
 
   // Alert on server errors
   if (isInternalError) {

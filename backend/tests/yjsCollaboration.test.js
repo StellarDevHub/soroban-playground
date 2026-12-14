@@ -30,8 +30,12 @@ describe('Yjs concurrent editing convergence', () => {
     Y.applyUpdate(replayB, rightUpdate);
     Y.applyUpdate(replayB, leftUpdate);
 
-    expect(replayA.getText('source').toString()).toBe(base.getText('source').toString());
-    expect(replayB.getText('source').toString()).toBe(base.getText('source').toString());
+    expect(replayA.getText('source').toString()).toBe(
+      base.getText('source').toString()
+    );
+    expect(replayB.getText('source').toString()).toBe(
+      base.getText('source').toString()
+    );
   });
 
   it('preserves independent insertions made by multiple developers', () => {

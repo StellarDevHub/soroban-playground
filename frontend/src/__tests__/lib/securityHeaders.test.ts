@@ -72,9 +72,13 @@ function cspDirectives(csp: string): Record<string, string[]> {
 
 let rules: HeaderRule[];
 let directives: Record<string, string[]>;
+let securityRule: HeaderRule;
 
 beforeAll(async () => {
   rules = await loadHeaderRules();
+  // next.config.ts also emits cache rules for static assets; the security
+  // headers live on the catch-all rule, wherever it sits in the list.
+  securityRule = rules.find((rule) => rule.source === "/:path*")!;
   // A representative fixed nonce keeps the assertions deterministic; the
   // randomness of the real value is covered by the `generateNonce` block below.
   directives = cspDirectives(buildContentSecurityPolicy("dGVzdC1ub25jZQ=="));
@@ -82,17 +86,17 @@ beforeAll(async () => {
 
 describe("security headers - route scope", () => {
   it("applies the headers to every route", () => {
-    expect(rules[0].source).toBe("/:path*");
+    expect(securityRule.source).toBe("/:path*");
   });
 
   it("sends exactly one header set", () => {
-    expect(rules).toHaveLength(1);
+    expect(rules.filter((rule) => rule.source === "/:path*")).toHaveLength(1);
   });
 
   it("leaves the CSP to middleware, which can mint a per-request nonce", () => {
     // If the CSP came back here it would be frozen at build time, and a build
     // time nonce is a constant an attacker can simply read off the page.
-    const csp = rules[0].headers.find(
+    const csp = securityRule.headers.find(
       (entry) => entry.key.toLowerCase() === "content-security-policy",
     );
 
@@ -101,7 +105,7 @@ describe("security headers - route scope", () => {
 });
 
 describe("security headers - transport and framing", () => {
-  const value = (key: string): string => rules[0].headers.find((entry) => entry.key === key)?.value;
+  const value = (key: string): string => securityRule.headers.find((entry) => entry.key === key)?.value;
 
   it("sets Strict-Transport-Security with preload", () => {
     expect(value("Strict-Transport-Security")).toContain("max-age=63072000");

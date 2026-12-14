@@ -1,5 +1,32 @@
 import { xdr, scValToNative } from "@stellar/stellar-sdk";
 
+/**
+ * Convert a decoded XDR object to a plain JSON value. Newer stellar-sdk
+ * versions expose `toJSON()` on XDR types; the pinned 12.x does not, so
+ * fall back to a switch/base64 summary instead of throwing (which the
+ * decode loop would misreport as "Unknown" type).
+ */
+function xdrToPlain(value: any): any {
+  if (value && typeof value.toJSON === "function") {
+    try {
+      return value.toJSON();
+    } catch {
+      // fall through to the summary form
+    }
+  }
+  if (value && typeof value.toXDR === "function") {
+    try {
+      return {
+        switch: typeof value.switch === "function" ? value.switch().name : undefined,
+        base64: value.toXDR("base64"),
+      };
+    } catch {
+      return String(value);
+    }
+  }
+  return value;
+}
+
 export type XdrType =
   | "Auto"
   | "ScVal"
@@ -215,35 +242,35 @@ export function decodeXdrPayload(
         }
         case "TransactionEnvelope": {
           decodedObj = xdr.TransactionEnvelope.fromXDR(cleanInput, "base64");
-          nativeVal = decodedObj.toJSON();
+          nativeVal = xdrToPlain(decodedObj);
           break;
         }
         case "LedgerEntryData": {
           decodedObj = xdr.LedgerEntryData.fromXDR(cleanInput, "base64");
-          nativeVal = decodedObj.toJSON();
+          nativeVal = xdrToPlain(decodedObj);
           break;
         }
         case "DiagnosticEvent": {
           decodedObj = xdr.DiagnosticEvent.fromXDR(cleanInput, "base64");
           nativeVal = {
             inSuccessfulContractCall: decodedObj.inSuccessfulContractCall(),
-            event: decodedObj.event().toJSON(),
+            event: xdrToPlain(decodedObj.event()),
           };
           break;
         }
         case "ContractEvent": {
           decodedObj = xdr.ContractEvent.fromXDR(cleanInput, "base64");
-          nativeVal = decodedObj.toJSON();
+          nativeVal = xdrToPlain(decodedObj);
           break;
         }
         case "LedgerKey": {
           decodedObj = xdr.LedgerKey.fromXDR(cleanInput, "base64");
-          nativeVal = decodedObj.toJSON();
+          nativeVal = xdrToPlain(decodedObj);
           break;
         }
         case "TransactionResult": {
           decodedObj = xdr.TransactionResult.fromXDR(cleanInput, "base64");
-          nativeVal = decodedObj.toJSON();
+          nativeVal = xdrToPlain(decodedObj);
           break;
         }
       }

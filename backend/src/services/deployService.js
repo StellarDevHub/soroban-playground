@@ -146,7 +146,9 @@ function spawnCliDeployAttempt(
     const timeout = setTimeout(() => {
       addSpanEvent(span, 'deploy.timeout');
       terminateChildProcess(child);
-      const err = new Error(`Deployment timed out for ${contract.contractName}`);
+      const err = new Error(
+        `Deployment timed out for ${contract.contractName}`
+      );
       err.code = 'DEPLOY_TIMEOUT';
       finish(err);
     }, timeoutMs);
@@ -166,7 +168,9 @@ function spawnCliDeployAttempt(
     const onAbort = () => {
       addSpanEvent(span, 'deploy.cancelled');
       terminateChildProcess(child);
-      const err = new Error(`Deployment cancelled for ${contract.contractName}`);
+      const err = new Error(
+        `Deployment cancelled for ${contract.contractName}`
+      );
       err.code = 'DEPLOY_CANCELLED';
       finish(err);
     };
@@ -365,9 +369,7 @@ export async function deployContract(contract, { signal, onProgress } = {}) {
             contractName: contract.contractName,
             network: contract.network,
             ...(currentFee ? { fee: currentFee } : {}),
-            ...(bumpHistory.length > 0
-              ? { feeBumps: bumpHistory.length }
-              : {}),
+            ...(bumpHistory.length > 0 ? { feeBumps: bumpHistory.length } : {}),
           },
         }).catch(() => {});
 

@@ -17,7 +17,9 @@ import {
 } from '../src/services/compiler/compilerService.js';
 import { VerifyService } from '../src/services/verifyService.js';
 
-const WASM_HEADER = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const WASM_HEADER = Buffer.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+]);
 const CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 7));
 const SAMPLE_SOURCE = `#![no_std]
 use soroban_sdk::{contract, contractimpl, Env};
@@ -53,7 +55,11 @@ function buildCustomSection(name, payload) {
     nameBuf,
     payloadBuf,
   ]);
-  return Buffer.concat([Buffer.from([0x00]), encodeVarUint32(body.length), body]);
+  return Buffer.concat([
+    Buffer.from([0x00]),
+    encodeVarUint32(body.length),
+    body,
+  ]);
 }
 
 function buildSorobanWasm({
@@ -149,9 +155,9 @@ describe('Deterministic Compiler Pipeline (BACKEND-226)', () => {
   });
 
   it('rejects unpinned or unsupported rustc and SDK versions', () => {
-    expect(() =>
-      resolveBuildEnvironment({ rustcVersion: 'nightly' })
-    ).toThrow(/Unsupported rustcVersion/);
+    expect(() => resolveBuildEnvironment({ rustcVersion: 'nightly' })).toThrow(
+      /Unsupported rustcVersion/
+    );
     expect(() =>
       resolveBuildEnvironment({ sorobanSdkVersion: '^21.7' })
     ).toThrow(/exact semver patch version/);

@@ -364,7 +364,7 @@ function pickVersion(
     }
   }
   throw new Error(
-    `VP token too long for QR version ≤ 10 (${byteLen} bytes). ` +
+    `VP token too long for QR version ≤ 40 (${byteLen} bytes). ` +
     `Shorten the credential payload or reduce field verbosity.`
   );
 }

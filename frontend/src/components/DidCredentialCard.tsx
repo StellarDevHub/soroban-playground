@@ -813,7 +813,7 @@ export default function DidCredentialCard({
         className={`px-5 py-3 border-t flex items-center justify-between ${tk.sectionDivider} ${tk.fieldBg}`}
       >
         <span className={`text-[10px] font-mono truncate max-w-[180px] ${tk.mutedText}`}>
-          {truncate(credential.id, 36)}
+          {truncate(credential.id.split("#").pop() ?? credential.id, 36)}
         </span>
         <a
           href={`https://www.w3.org/TR/vc-data-model-2.0/`}

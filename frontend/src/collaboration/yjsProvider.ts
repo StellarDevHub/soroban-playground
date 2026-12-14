@@ -70,7 +70,7 @@ export class YjsCollaborationProvider {
   readonly clientId: string;
   readonly text: Y.Text;
 
-  private readonly presence = new Map<string, TimedPeerPresence>();
+  private presence = new Map<string, TimedPeerPresence>();
   private readonly listeners = new Set<() => void>();
   private readonly maxReconnectAttempts: number;
   private readonly enableWebRtcFallback: boolean;

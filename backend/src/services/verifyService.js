@@ -456,7 +456,12 @@ export class VerifyService {
       resolvedBuildEnv = resolveBuildEnvironment(buildEnv);
     } catch (error) {
       if (error instanceof DeterministicCompileError) {
-        throw new VerificationError(400, error.code, error.message, error.details);
+        throw new VerificationError(
+          400,
+          error.code,
+          error.message,
+          error.details
+        );
       }
       throw error;
     }

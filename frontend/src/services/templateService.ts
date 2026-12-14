@@ -2,7 +2,7 @@
  * Service to load and manage template metadata from contract directories
  */
 
-import { TemplateMetadata, TemplateFunctionality } from "@/types/template";
+import type { TemplateMetadata, TemplateFunctionality } from "../types/template.ts";
 
 export async function loadTemplateMetadata(): Promise<TemplateMetadata[]> {
   try {

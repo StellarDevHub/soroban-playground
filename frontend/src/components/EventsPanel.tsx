@@ -249,7 +249,7 @@ export function EventsPanel({
     });
   }, [capped, contractFilter, endLedger, eventType, startLedger, topicFilter]);
 
-  const listRef = useListRef();
+  const listRef = useListRef(null);
   const [autoScroll, setAutoScroll] = useState(true);
 
   useEffect(() => {

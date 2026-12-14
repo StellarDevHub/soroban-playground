@@ -491,6 +491,13 @@ export async function runSimulation(
   let fallback = false;
   try {
     rpcResult = await simulateFn(xdrToSimulate);
+    if (
+      !rpcResult ||
+      rpcResult.error ||
+      (!rpcResult.cost && !rpcResult.transactionData)
+    ) {
+      throw new Error(rpcResult?.error || 'Invalid simulation result from RPC');
+    }
   } catch {
     rpcResult = estimateFallback(xdrToSimulate);
     fallback = true;

@@ -120,7 +120,7 @@ function parseLedgerEntryChange(
   change: StellarSdk.xdr.LedgerEntryChange
 ): LedgerKeyDiff | null {
   try {
-    const arm = change.arm?.() || change.switch?.().name;
+    const arm = (change as any).arm?.() || change.switch?.().name;
 
     if (arm === "created" || (change as any).created) {
       const entry = (change as any).created();

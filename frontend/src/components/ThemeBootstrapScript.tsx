@@ -11,10 +11,10 @@ import { THEME_BOOTSTRAP_SCRIPT } from "@/lib/theme/engine";
  * async - and an async root layout is not a valid client component. Keeping the
  * async boundary narrow also means the rest of the layout stays synchronous.
  *
- * #1540: the CSP set by `middleware.ts` omits `'unsafe-inline'`, so this inline
+ * #1540: the CSP set by `proxy.ts` omits `'unsafe-inline'`, so this inline
  * script only executes when it carries the same nonce as the response policy.
- * The nonce arrives through the request header that middleware set, which is the
- * same value Next.js stamps onto its own bootstrap scripts. When middleware did
+ * The nonce arrives through the request header that the proxy set, which is the
+ * same value Next.js stamps onto its own bootstrap scripts. When the proxy did
  * not run (a static export, say) `extractNonce` returns null and the prop is
  * omitted rather than set to a placeholder that could never match.
  */

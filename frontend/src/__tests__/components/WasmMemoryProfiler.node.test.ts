@@ -7,7 +7,7 @@ import {
   estimateLinearMemoryBytes,
   formatMemoryBytes,
   getMemoryPressure,
-} from "../../utils/wasmMemoryHeatmap";
+} from "../../utils/wasmMemoryHeatmap.ts";
 import type { WasmMemoryProfile } from "../../utils/wasmInspector";
 
 const profile: WasmMemoryProfile = {
@@ -28,7 +28,8 @@ test("Soroban memory ceiling constants describe four 64 KiB pages", () => {
 });
 
 test("estimated linear memory includes static, stack and peak heap bytes", () => {
-  assert.strictEqual(estimateLinearMemoryBytes(profile), 212992);
+  // 20 KiB static + 64 KiB stack + 128 KiB peak heap = 212 KiB.
+  assert.strictEqual(estimateLinearMemoryBytes(profile), 217088);
 });
 
 test("pressure thresholds flag warning and ceiling breach correctly", () => {
@@ -49,7 +50,7 @@ test("heatmap segments cover the full ceiling and clamp over-budget profiles", (
     SOROBAN_MEMORY_CEILING_BYTES,
   );
   assert.strictEqual(segments[2].bytes, 128 * 1024);
-  assert.strictEqual(segments[3].bytes, 262144 - 212992);
+  assert.strictEqual(segments[3].bytes, 262144 - 217088);
 
   const overBudget = buildMemorySegments({
     ...profile,

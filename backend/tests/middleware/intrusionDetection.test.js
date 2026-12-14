@@ -31,7 +31,9 @@ const store = new Map();
 jest.mock('../../src/services/redisService.js', () => ({
   default: {
     get: jest.fn(async (key) => store.get(key) ?? null),
-    set: jest.fn(async (key, value, _ttl) => { store.set(key, value); }),
+    set: jest.fn(async (key, value, _ttl) => {
+      store.set(key, value);
+    }),
   },
 }));
 
@@ -59,8 +61,14 @@ function makeRes() {
   const res = {
     _status: 200,
     _body: null,
-    status(code) { this._status = code; return this; },
-    json(body) { this._body = body; return this; },
+    status(code) {
+      this._status = code;
+      return this;
+    },
+    json(body) {
+      this._body = body;
+      return this;
+    },
   };
   return res;
 }
@@ -221,12 +229,21 @@ describe('createIntrusionDetection — automatic jailing', () => {
     const ip = '7.7.7.7';
     store.set(`${SCORE_KEY_PREFIX}${ip}`, '96');
     const onBlock = jest.fn();
-    const mw = createIntrusionDetection({ scoreThreshold: 100, blockTtlSeconds: 86_400, scoreWindowSeconds: 86_400, onBlock });
+    const mw = createIntrusionDetection({
+      scoreThreshold: 100,
+      blockTtlSeconds: 86_400,
+      scoreWindowSeconds: 86_400,
+      onBlock,
+    });
 
     const req = makeReq({ ip, query: { f: '../../etc/passwd' } });
     await mw(req, makeRes(), jest.fn());
 
-    expect(onBlock).toHaveBeenCalledWith(ip, expect.any(Array), expect.any(Number));
+    expect(onBlock).toHaveBeenCalledWith(
+      ip,
+      expect.any(Array),
+      expect.any(Number)
+    );
   });
 
   it('accumulates scores from multiple requests before jailing', async () => {

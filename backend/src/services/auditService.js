@@ -48,7 +48,9 @@ export function extractRecordData(record) {
 
   return {
     action: record.action ?? '',
-    actor: record.actor ?? (record.user_id != null ? String(record.user_id) : 'system'),
+    actor:
+      record.actor ??
+      (record.user_id != null ? String(record.user_id) : 'system'),
     tenant_id: record.tenant_id ?? 'public',
     timestamp,
     metadata,
@@ -65,7 +67,10 @@ export function computeRecordHash(prevHash, record) {
     typeof record === 'string'
       ? record
       : canonicalStringify(extractRecordData(record));
-  return crypto.createHash('sha256').update(`${prev}${recordData}`).digest('hex');
+  return crypto
+    .createHash('sha256')
+    .update(`${prev}${recordData}`)
+    .digest('hex');
 }
 
 /**
@@ -73,7 +78,10 @@ export function computeRecordHash(prevHash, record) {
  */
 export function computeMerkleRoot(hashes) {
   if (!hashes || hashes.length === 0) {
-    return crypto.createHash('sha256').update('EMPTY_AUDIT_WINDOW').digest('hex');
+    return crypto
+      .createHash('sha256')
+      .update('EMPTY_AUDIT_WINDOW')
+      .digest('hex');
   }
 
   let level = [...hashes];
@@ -97,7 +105,10 @@ export function computeMerkleRoot(hashes) {
  * Verify an ordered array of audit records for cryptographic hash-chain integrity.
  * Detects any altered historical field, deleted record, or broken prev_hash link.
  */
-export function verifyAuditRecords(records, expectedInitialPrevHash = GENESIS_HASH) {
+export function verifyAuditRecords(
+  records,
+  expectedInitialPrevHash = GENESIS_HASH
+) {
   if (!Array.isArray(records) || records.length === 0) {
     return {
       valid: true,
@@ -236,7 +247,11 @@ export class AuditService {
       };
 
       const inserted = await trx(this.tableName).insert(row).returning('*');
-      if (Array.isArray(inserted) && inserted.length > 0 && typeof inserted[0] === 'object') {
+      if (
+        Array.isArray(inserted) &&
+        inserted.length > 0 &&
+        typeof inserted[0] === 'object'
+      ) {
         return inserted[0];
       }
 
@@ -250,7 +265,11 @@ export class AuditService {
    * Fetch audit records in chronological order and verify the entire hash chain
    * (or a partition-pruned time range).
    */
-  async verifyChain({ startTime = null, endTime = null, expectedInitialPrevHash = GENESIS_HASH } = {}) {
+  async verifyChain({
+    startTime = null,
+    endTime = null,
+    expectedInitialPrevHash = GENESIS_HASH,
+  } = {}) {
     let query = this.db(this.tableName)
       .select('*')
       .orderBy('timestamp', 'asc')
@@ -280,7 +299,8 @@ export class AuditService {
    * to Stellar or an immutable S3 storage bucket (Object Lock).
    */
   async anchorHourlyRootHash(referenceDate = new Date(), options = {}) {
-    const ref = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+    const ref =
+      referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
     const hourStart = new Date(
       Date.UTC(
         ref.getUTCFullYear(),
@@ -326,11 +346,17 @@ export class AuditService {
     if (typeof stellarHandler === 'function') {
       const result = await stellarHandler(manifest);
       anchorType = 'stellar';
-      anchorRef = typeof result === 'string' ? result : result?.txHash || result?.hash || windowKey;
+      anchorRef =
+        typeof result === 'string'
+          ? result
+          : result?.txHash || result?.hash || windowKey;
     } else if (typeof s3Handler === 'function') {
       const result = await s3Handler(manifest);
       anchorType = 's3';
-      anchorRef = typeof result === 'string' ? result : result?.key || result?.etag || windowKey;
+      anchorRef =
+        typeof result === 'string'
+          ? result
+          : result?.key || result?.etag || windowKey;
     }
 
     const anchorRecord = {
@@ -396,7 +422,12 @@ export class AuditService {
 /**
  * Create an immutable S3 Object Lock anchor handler for AuditService.
  */
-export function createS3ImmutableAnchor({ s3Client, bucket, prefix = 'audit-roots/', retentionDays = 365 }) {
+export function createS3ImmutableAnchor({
+  s3Client,
+  bucket,
+  prefix = 'audit-roots/',
+  retentionDays = 365,
+}) {
   return async (manifest) => {
     const key = `${prefix}${manifest.windowKey}.json`;
     const retainUntilDate = new Date(Date.now() + retentionDays * 86400 * 1000);
@@ -424,7 +455,12 @@ export function createStellarAnchor({ submitManageData }) {
     const name = manifest.windowKey.slice(0, 64);
     const value = Buffer.from(manifest.rootHash, 'hex');
     const result = await submitManageData({ name, value, manifest });
-    return { txHash: typeof result === 'string' ? result : result?.hash || result?.txHash || name };
+    return {
+      txHash:
+        typeof result === 'string'
+          ? result
+          : result?.hash || result?.txHash || name,
+    };
   };
 }
 

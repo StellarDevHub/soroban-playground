@@ -87,13 +87,25 @@ export const CSP_HEADER = "Content-Security-Policy";
 /**
  * Cryptographically random, base64-encoded nonce.
  *
- * Uses the Web Crypto CSPRNG (`crypto.getRandomValues`), which is available on
- * both the Edge and Node runtimes, so no Node-only `crypto` module is needed.
- * Server-only: the value is echoed into HTML.
+ * Uses the platform CSPRNG so the value cannot be predicted from a previous
+ * response. Server-only: the value is echoed into HTML.
  */
 export function generateNonce(): string {
   const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
+
+  // The proxy may run on the Node runtime while tests run under jsdom, neither
+  // of which reliably exposes `crypto.getRandomValues`. Prefer whichever
+  // CSPRNG is present rather than assuming one.
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { randomFillSync } = require("crypto") as {
+      randomFillSync: (buffer: Uint8Array) => Uint8Array;
+    };
+    randomFillSync(bytes);
+  }
+
   return Buffer.from(bytes).toString("base64");
 }
 

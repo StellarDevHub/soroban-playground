@@ -3,7 +3,7 @@ import assert from "node:assert";
 import {
   computeWasmDiff,
   WASM_DIFF_PRESETS,
-} from "../../services/wasmDisassemblyService";
+} from "../../services/wasmDisassemblyService.ts";
 import type { WasmDisassemblySummary } from "../../workers/wasmDisassembly.worker";
 
 test("WasmDisassemblyService: computeWasmDiff accurately calculates bloat and differentials", () => {

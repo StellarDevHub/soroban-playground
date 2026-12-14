@@ -131,16 +131,16 @@ wal-g backup-fetch --pg-prefix="$WALG_GCP_PREFIX" /tmp/restore-check
 
 Configure the backend with:
 
-| Variable | Required | Description |
-| --- | --- | --- |
-| `BACKUP_ENABLED` | yes | Enables the default daily snapshot schedule (`02:00`) |
-| `BACKUP_S3_BUCKET` | yes | S3 bucket for encrypted SQLite snapshots |
-| `BACKUP_S3_PREFIX` | no | Object prefix (default `sqlite-backups/`) |
-| `BACKUP_S3_REGION` | no | AWS region (default `us-east-1`) |
-| `BACKUP_KMS_PROVIDER` | yes | `aws-kms` or `vault`; local/raw key providers are rejected |
-| `AWS_KMS_KEY_ID` | AWS KMS | KMS key ID/ARN; workload identity must allow `kms:Encrypt` and `kms:Decrypt` |
-| `VAULT_ADDR`, `VAULT_TOKEN` | Vault | Vault Transit endpoint and runtime token |
-| `BACKUP_VAULT_TRANSIT_MOUNT`, `BACKUP_VAULT_TRANSIT_KEY` | Vault | Dedicated Transit mount/key (defaults `transit` and `soroban-backups`) |
+| Variable                                                 | Required | Description                                                                  |
+| -------------------------------------------------------- | -------- | ---------------------------------------------------------------------------- |
+| `BACKUP_ENABLED`                                         | yes      | Enables the default daily snapshot schedule (`02:00`)                        |
+| `BACKUP_S3_BUCKET`                                       | yes      | S3 bucket for encrypted SQLite snapshots                                     |
+| `BACKUP_S3_PREFIX`                                       | no       | Object prefix (default `sqlite-backups/`)                                    |
+| `BACKUP_S3_REGION`                                       | no       | AWS region (default `us-east-1`)                                             |
+| `BACKUP_KMS_PROVIDER`                                    | yes      | `aws-kms` or `vault`; local/raw key providers are rejected                   |
+| `AWS_KMS_KEY_ID`                                         | AWS KMS  | KMS key ID/ARN; workload identity must allow `kms:Encrypt` and `kms:Decrypt` |
+| `VAULT_ADDR`, `VAULT_TOKEN`                              | Vault    | Vault Transit endpoint and runtime token                                     |
+| `BACKUP_VAULT_TRANSIT_MOUNT`, `BACKUP_VAULT_TRANSIT_KEY` | Vault    | Dedicated Transit mount/key (defaults `transit` and `soroban-backups`)       |
 
 The S3 object contains a versioned header, the wrapped data key, a random
 12-byte nonce, the AES-GCM ciphertext, and its authentication tag. Do not set or

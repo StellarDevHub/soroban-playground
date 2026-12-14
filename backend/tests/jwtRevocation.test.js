@@ -45,7 +45,8 @@ function mockRes() {
 }
 
 describe('JWT revocation engine', () => {
-  const secret = process.env.JWT_SECRET || process.env.JWT_SECRETS || 'dev-secret-change-me';
+  const secret =
+    process.env.JWT_SECRET || process.env.JWT_SECRETS || 'dev-secret-change-me';
 
   beforeEach(() => {
     revokedStore.clear();

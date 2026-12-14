@@ -60,7 +60,9 @@ describe('TempCleanupService', () => {
     });
 
     (fs.open as jest.Mock).mockRejectedValueOnce(
-      Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }),
+      Object.assign(new Error('EBUSY: resource busy or locked'), {
+        code: 'EBUSY',
+      })
     );
     (fs.rm as jest.Mock).mockResolvedValue(undefined);
 
@@ -87,7 +89,9 @@ describe('TempCleanupService', () => {
       isDirectory: () => false,
     });
 
-    (fs.open as jest.Mock).mockResolvedValue({ close: jest.fn().mockResolvedValue(undefined) });
+    (fs.open as jest.Mock).mockResolvedValue({
+      close: jest.fn().mockResolvedValue(undefined),
+    });
     (fs.rm as jest.Mock)
       .mockRejectedValueOnce(new Error('EACCES: permission denied'))
       .mockResolvedValueOnce(undefined);

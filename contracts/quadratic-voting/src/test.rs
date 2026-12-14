@@ -459,9 +459,7 @@ fn test_split_balance_yields_no_vote_advantage() {
     // that a single identity's power is never less than the sum-of-parts cost
     // would imply for the same balance, i.e. the mapping is concave, not convex.
     let whole = client.balance_to_voting_power(&100);
-    let split_sum: i128 = (0..10)
-        .map(|_| client.balance_to_voting_power(&10))
-        .sum();
+    let split_sum: i128 = (0..10).map(|_| client.balance_to_voting_power(&10)).sum();
 
     // Concavity means splitting yields MORE total power, which is the Sybil
     // exposure this issue describes. Assert the current behavior explicitly so

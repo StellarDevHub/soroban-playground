@@ -148,9 +148,11 @@ describe("CropInsuranceDashboard Component", () => {
     const parcelRow2 = screen.getByTestId("parcel-row-parcel-ia-02");
     fireEvent.click(parcelRow2);
 
+    // The parcel name appears both in the parcels table and in the active
+    // policy panel; after selection both copies are present.
     expect(
-      screen.getByText("Prairie Valley Soybean Reserve"),
-    ).toBeInTheDocument();
+      screen.getAllByText("Prairie Valley Soybean Reserve"),
+    ).toHaveLength(2);
     expect(screen.getByText("Policy #102")).toBeInTheDocument();
   });
 });

@@ -29,7 +29,8 @@ function encodeBase64(value) {
 function toUint8Array(value) {
   if (!value) return null;
   if (value instanceof Uint8Array) return value;
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (ArrayBuffer.isView(value))
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   if (Buffer.isBuffer(value)) return Uint8Array.from(value);
   if (typeof value === 'string') {
     return Uint8Array.from(Buffer.from(value, 'base64'));
@@ -64,9 +65,10 @@ export async function loadYjsDocument(projectId, documentId) {
 export async function applyYjsUpdate(projectId, documentId, updateValue) {
   const project = normalizeId(projectId, 'projectId');
   const docId = normalizeId(documentId, 'documentId');
-  const update = typeof updateValue === 'string'
-    ? decodeBase64(updateValue, 'update')
-    : toUint8Array(updateValue);
+  const update =
+    typeof updateValue === 'string'
+      ? decodeBase64(updateValue, 'update')
+      : toUint8Array(updateValue);
   if (!update?.length) throw new Error('update must contain Yjs binary data');
 
   const db = getDatabase();
@@ -120,8 +122,14 @@ export async function getYjsDocumentState(projectId, documentId) {
   return {
     projectId: project,
     documentId: docId,
-    snapshot: typeof row.snapshot === 'string' ? row.snapshot : encodeBase64(toUint8Array(row.snapshot) ?? new Uint8Array()),
-    stateVector: typeof row.state_vector === 'string' ? row.state_vector : encodeBase64(toUint8Array(row.state_vector) ?? new Uint8Array()),
+    snapshot:
+      typeof row.snapshot === 'string'
+        ? row.snapshot
+        : encodeBase64(toUint8Array(row.snapshot) ?? new Uint8Array()),
+    stateVector:
+      typeof row.state_vector === 'string'
+        ? row.state_vector
+        : encodeBase64(toUint8Array(row.state_vector) ?? new Uint8Array()),
     updatedAt: row.updated_at,
   };
 }
@@ -136,8 +144,14 @@ export async function getYjsUpdatesSince(projectId, documentId, sinceId = 0) {
   );
   return rows.map((row) => ({
     id: row.id,
-    update: typeof row.update_data === 'string' ? row.update_data : encodeBase64(toUint8Array(row.update_data) ?? new Uint8Array()),
-    stateVector: typeof row.state_vector === 'string' ? row.state_vector : encodeBase64(toUint8Array(row.state_vector) ?? new Uint8Array()),
+    update:
+      typeof row.update_data === 'string'
+        ? row.update_data
+        : encodeBase64(toUint8Array(row.update_data) ?? new Uint8Array()),
+    stateVector:
+      typeof row.state_vector === 'string'
+        ? row.state_vector
+        : encodeBase64(toUint8Array(row.state_vector) ?? new Uint8Array()),
     createdAt: row.created_at,
   }));
 }

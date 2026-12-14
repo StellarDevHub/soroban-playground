@@ -546,8 +546,7 @@ export class StorageService {
    * @returns {Promise<object>} Upload result
    */
   async putObject(key, content, metadata = {}) {
-    const buffer =
-      typeof content === 'string' ? Buffer.from(content) : content;
+    const buffer = typeof content === 'string' ? Buffer.from(content) : content;
     await uploadBuffer(buffer, key, metadata);
     return {
       key,

@@ -96,7 +96,9 @@ export function aesDecrypt({ iv, ciphertext, tag }, key) {
  */
 export async function envelopeEncrypt(plaintext, kms) {
   if (!kms || typeof kms.wrapKey !== 'function' || !kms.kekId) {
-    throw new Error('envelopeEncrypt: a KMS adapter with wrapKey and kekId is required');
+    throw new Error(
+      'envelopeEncrypt: a KMS adapter with wrapKey and kekId is required'
+    );
   }
   const dek = randomBytes(AES_KEY_LENGTH);
   try {
@@ -126,7 +128,9 @@ export async function envelopeDecrypt(envelope, kms) {
     throw new Error('envelopeDecrypt: unsupported envelope version');
   }
   if (!kms || typeof kms.unwrapKey !== 'function') {
-    throw new Error('envelopeDecrypt: a KMS adapter with unwrapKey is required');
+    throw new Error(
+      'envelopeDecrypt: a KMS adapter with unwrapKey is required'
+    );
   }
   const dek = await kms.unwrapKey(envelope.wrappedDek, envelope.kekId);
   try {

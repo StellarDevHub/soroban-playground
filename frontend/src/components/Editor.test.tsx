@@ -107,9 +107,9 @@ describe('Editor', () => {
 
     const createMock = monaco.editor.create as jest.Mock;
     const editorInstance = createMock.mock.results[0].value;
-
-    expect(editorInstance.getModel).toHaveBeenCalled();
-    const modelInstance = editorInstance.getModel();
+    // useMonaco keeps a direct model reference (passed to editor.create)
+    // rather than calling editor.getModel().
+    const modelInstance = createMock.mock.calls[0][1].model;
 
     expect(editorInstance.dispose).not.toHaveBeenCalled();
     expect(modelInstance.dispose).not.toHaveBeenCalled();

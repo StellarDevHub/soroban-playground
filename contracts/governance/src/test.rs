@@ -810,7 +810,6 @@ fn test_delegation_cycle_resolves_without_panicking() {
     assert_eq!(client.get_delegate(&a), resolved_first);
 }
 
-
 #[test]
 fn test_snapshot_balance_ignores_tokens_minted_after_proposal() {
     let (env, admin, client) = setup();
@@ -835,7 +834,10 @@ fn test_guardian_can_veto_passed_proposal_during_timelock() {
     client.guardian_veto(&guardian, &id);
     assert_eq!(client.get_proposal(&id).status, ProposalStatus::Cancelled);
     env.ledger().with_mut(|l| l.timestamp += 172_800);
-    assert_eq!(client.try_execute(&proposer, &id), Err(Ok(Error::ProposalCancelled)));
+    assert_eq!(
+        client.try_execute(&proposer, &id),
+        Err(Ok(Error::ProposalCancelled))
+    );
 }
 
 #[test]
@@ -848,9 +850,11 @@ fn test_non_guardian_cannot_veto() {
     client.vote(&proposer, &id, &VoteChoice::For);
     env.ledger().with_mut(|l| l.timestamp += 101);
     client.finalise(&id);
-    assert_eq!(client.try_guardian_veto(&attacker, &id), Err(Ok(Error::NotGuardian)));
+    assert_eq!(
+        client.try_guardian_veto(&attacker, &id),
+        Err(Ok(Error::NotGuardian))
+    );
 }
-
 
 #[test]
 fn test_delegation_change_after_snapshot_does_not_redirect_vote() {
@@ -874,7 +878,6 @@ fn test_delegation_change_after_snapshot_does_not_redirect_vote() {
     client.vote(&delegator, &id, &VoteChoice::For);
     assert_eq!(client.get_proposal(&id).votes_for, 200);
 }
-
 
 #[test]
 fn test_guardian_cannot_veto_after_window_closes() {

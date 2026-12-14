@@ -43,7 +43,7 @@ export class TempCleanupService {
     } catch (error) {
       this.logger.error(
         'Error scanning base temp directory for WASM cleanup:',
-        error as Error,
+        error as Error
       );
       return { deletedDirs, reclaimedBytes, skippedLocked, failed: 1 };
     }
@@ -80,21 +80,21 @@ export class TempCleanupService {
 
         this.logger.debug(
           `Purged temp directory: ${entry.name} (Age: ${Math.round(
-            dirAgeMs / 60000,
-          )}m, Size: ${(dirSizeBytes / (1024 * 1024)).toFixed(2)} MB)`,
+            dirAgeMs / 60000
+          )}m, Size: ${(dirSizeBytes / (1024 * 1024)).toFixed(2)} MB)`
         );
       } catch (error) {
         failed++;
         this.logger.error(
           `Failed to process or delete temp dir ${dirPath}:`,
-          error as Error,
+          error as Error
         );
       }
     }
 
     const reclaimedMb = (reclaimedBytes / (1024 * 1024)).toFixed(2);
     this.logger.log(
-      `WASM Garbage Collection finished. Reclaimed ${reclaimedMb} MB across ${deletedDirs} temp directories (skipped locked: ${skippedLocked}, failed: ${failed}).`,
+      `WASM Garbage Collection finished. Reclaimed ${reclaimedMb} MB across ${deletedDirs} temp directories (skipped locked: ${skippedLocked}, failed: ${failed}).`
     );
 
     return { deletedDirs, reclaimedBytes, skippedLocked, failed };
@@ -128,7 +128,12 @@ export class TempCleanupService {
     let lastError: unknown;
     for (let i = 0; i < attempts; i++) {
       try {
-        await fs.rm(dirPath, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+        await fs.rm(dirPath, {
+          recursive: true,
+          force: true,
+          maxRetries: 2,
+          retryDelay: 100,
+        });
         return;
       } catch (error) {
         lastError = error;

@@ -35,10 +35,10 @@ pub enum DataKey {
     Provider(Address),
     Dataset(u64),
     ProviderDatasets(Address),
-    License(u64, Address), // (dataset_id, buyer)
-    Lease(u64, Address), // (dataset_id, buyer) -> expiration timestamp
-    CleanupCursor(u64), // next buyer index to inspect during bounded cleanup
-    DatasetBuyers(u64), // legacy roster for deployments predating indexed buyers
+    License(u64, Address),  // (dataset_id, buyer)
+    Lease(u64, Address),    // (dataset_id, buyer) -> expiration timestamp
+    CleanupCursor(u64),     // next buyer index to inspect during bounded cleanup
+    DatasetBuyers(u64),     // legacy roster for deployments predating indexed buyers
     DatasetBuyer(u64, u32), // indexed buyer slot
     DatasetBuyerCount(u64),
     BuyerListed(u64, Address),
@@ -463,9 +463,10 @@ impl DataMarketplaceContract {
             },
         };
         env.storage().persistent().set(&key, &license);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Lease(dataset_id, buyer.clone()), &license.expires_at);
+        env.storage().persistent().set(
+            &DataKey::Lease(dataset_id, buyer.clone()),
+            &license.expires_at,
+        );
 
         // Keep the roster unique. An expired buyer may still be present until
         // a keeper cleans it up; in that case reactivation must not double-count.
@@ -494,8 +495,10 @@ impl DataMarketplaceContract {
             .persistent()
             .set(&DataKey::BuyerStats(buyer.clone()), &b_stats);
 
-        env.events()
-            .publish((TOPIC_BUY, dataset.provider, dataset_id), (buyer.clone(), cost));
+        env.events().publish(
+            (TOPIC_BUY, dataset.provider, dataset_id),
+            (buyer.clone(), cost),
+        );
         // Standardized off-chain key-release request: consumers receive the
         // dataset, buyer, expiry, and encryption public key (never a secret key).
         env.events().publish(
@@ -665,22 +668,18 @@ impl DataMarketplaceContract {
                     Some(expiry) => {
                         env.storage().persistent().remove(&lease_key);
                         env.storage().persistent().remove(&license_key);
-                        env.storage().persistent().remove(&DataKey::BuyerListed(
-                            dataset_id,
-                            buyer.clone(),
-                        ));
+                        env.storage()
+                            .persistent()
+                            .remove(&DataKey::BuyerListed(dataset_id, buyer.clone()));
                         env.storage().persistent().remove(&slot_key);
                         cleaned = cleaned.saturating_add(1);
-                        env.events().publish(
-                            (TOPIC_ACCESS, TOPIC_REVOKE, dataset_id),
-                            (buyer, expiry),
-                        );
+                        env.events()
+                            .publish((TOPIC_ACCESS, TOPIC_REVOKE, dataset_id), (buyer, expiry));
                     }
                     None => {
-                        env.storage().persistent().remove(&DataKey::BuyerListed(
-                            dataset_id,
-                            buyer,
-                        ));
+                        env.storage()
+                            .persistent()
+                            .remove(&DataKey::BuyerListed(dataset_id, buyer));
                         env.storage().persistent().remove(&slot_key);
                         cleaned = cleaned.saturating_add(1);
                     }
@@ -813,7 +812,11 @@ impl DataMarketplaceContract {
 
     pub fn get_dataset_buyers(env: Env, dataset_id: u64) -> Vec<Address> {
         // Preserve read compatibility for any pre-indexed stored roster.
-        if !env.storage().persistent().has(&DataKey::DatasetBuyerCount(dataset_id)) {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::DatasetBuyerCount(dataset_id))
+        {
             return env
                 .storage()
                 .persistent()

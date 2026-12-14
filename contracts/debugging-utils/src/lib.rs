@@ -72,12 +72,7 @@ fn ensure_initialized(env: &Env) -> Result<(), Error> {
     Ok(())
 }
 
-fn make_diff_string(
-    env: &Env,
-    _key: &String,
-    _val_a: &Option<Val>,
-    val_b: &Option<Val>,
-) -> String {
+fn make_diff_string(env: &Env, _key: &String, _val_a: &Option<Val>, val_b: &Option<Val>) -> String {
     match val_b {
         Some(_) => String::from_str(env, "k: A -> B"),
         None => String::from_str(env, "k: A -> None"),

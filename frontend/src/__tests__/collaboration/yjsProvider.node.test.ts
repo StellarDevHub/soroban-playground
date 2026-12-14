@@ -7,7 +7,7 @@ import {
   pruneStalePresence,
   type PeerPresence,
   type TimedPeerPresence,
-} from "../../collaboration/yjsPresence";
+} from "../../collaboration/yjsPresence.ts";
 
 const now = 1_700_000_000_000;
 

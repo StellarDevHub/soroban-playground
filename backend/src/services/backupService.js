@@ -155,9 +155,7 @@ class AES256GcmDecryptTransform extends Transform {
         this._headerLength === null
       ) {
         if (
-          !this._header
-            .subarray(0, BACKUP_MAGIC.length)
-            .equals(BACKUP_MAGIC)
+          !this._header.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)
         ) {
           throw new Error('Unsupported or invalid backup format');
         }
@@ -202,7 +200,10 @@ class AES256GcmDecryptTransform extends Transform {
     if (remaining.length) {
       const combined = Buffer.concat([this._tail, remaining]);
       if (combined.length > AES_TAG_LENGTH) {
-        const ciphertext = combined.subarray(0, combined.length - AES_TAG_LENGTH);
+        const ciphertext = combined.subarray(
+          0,
+          combined.length - AES_TAG_LENGTH
+        );
         this._tail = combined.subarray(combined.length - AES_TAG_LENGTH);
         const plaintext = this._decipher.update(ciphertext);
         if (plaintext.length) this.push(plaintext);
@@ -215,7 +216,9 @@ class AES256GcmDecryptTransform extends Transform {
   _flush(callback) {
     try {
       if (!this._decipher || this._tail.length !== AES_TAG_LENGTH) {
-        throw new Error('Backup is truncated or has an invalid encryption header');
+        throw new Error(
+          'Backup is truncated or has an invalid encryption header'
+        );
       }
       this._decipher.setAuthTag(this._tail);
       const final = this._decipher.final();
@@ -446,11 +449,7 @@ export async function runBackup() {
     );
 
     // 4. Prune backups older than the retention window
-    const deleted = await pruneOldBackups(
-      s3Client,
-      cfg.s3Bucket,
-      cfg.s3Prefix
-    );
+    const deleted = await pruneOldBackups(s3Client, cfg.s3Bucket, cfg.s3Prefix);
     if (deleted > 0) {
       logger.info(
         JSON.stringify({ level: 'info', msg: 'backup:pruned', count: deleted })

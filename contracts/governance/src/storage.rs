@@ -56,12 +56,17 @@ inst!(get_deposit, set_deposit, Deposit, i128, 0);
 /// Monotonic mutation index. Unlike timestamps, this distinguishes multiple
 /// state changes made within the same ledger.
 pub fn checkpoint_count(env: &Env) -> u32 {
-    env.storage().instance().get(&InstanceKey::CheckpointCount).unwrap_or(0)
+    env.storage()
+        .instance()
+        .get(&InstanceKey::CheckpointCount)
+        .unwrap_or(0)
 }
 
 fn next_checkpoint(env: &Env) -> u32 {
     let next = checkpoint_count(env).saturating_add(1);
-    env.storage().instance().set(&InstanceKey::CheckpointCount, &next);
+    env.storage()
+        .instance()
+        .set(&InstanceKey::CheckpointCount, &next);
     next
 }
 

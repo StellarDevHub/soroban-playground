@@ -183,7 +183,9 @@ export const ENV_SCHEMA = z.object({
     .default('local'),
   ENVELOPE_ENCRYPTION_KEK_ID: z.string().optional(),
   ENVELOPE_ENCRYPTION_DEK_ROTATION_DAYS: intEnv(90),
-  ENVELOPE_ENCRYPTION_ALGORITHM: z.literal('aes-256-gcm').default('aes-256-gcm'),
+  ENVELOPE_ENCRYPTION_ALGORITHM: z
+    .literal('aes-256-gcm')
+    .default('aes-256-gcm'),
 });
 
 // ─── Validation result ────────────────────────────────────────────────────────

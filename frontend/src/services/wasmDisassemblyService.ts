@@ -11,8 +11,8 @@ import type {
   WasmDisassemblySummary,
   WasmExportSummary,
   WasmImportSummary,
-} from "@/workers/wasmDisassembly.worker";
-import { parseSorobanMetadata } from "@/utils/sorobanMetadata";
+} from "../workers/wasmDisassembly.worker.ts";
+import { parseSorobanMetadata } from "../utils/sorobanMetadata.ts";
 
 export interface WasmDisassemblyResult {
   wat: string;

@@ -75,6 +75,7 @@ function useSession() {
   }, [identity, manager, session.user, wallet.address, accountMismatch]);
 
   // Monitor JWT expiration, trigger backup, and display warning modal 2 minutes before timeout
+  const refreshAttemptedFor = useRef<string | null>(null);
   useEffect(() => {
     if (!session.token || !session.expiresAt) {
       setShowTimeoutModal(false);
@@ -84,6 +85,18 @@ function useSession() {
     const checkInterval = setInterval(() => {
       const remainingMs = session.expiresAt - Date.now();
       const remainingSecs = Math.max(0, Math.ceil(remainingMs / 1000));
+
+      // Silently refresh inside the 60s skew window (the same window
+      // getAuthToken uses) so an active session rolls over without dropping
+      // to the timeout modal; a failed refresh clears the session.
+      if (
+        remainingMs > 0 &&
+        remainingMs <= 60000 &&
+        refreshAttemptedFor.current !== session.token
+      ) {
+        refreshAttemptedFor.current = session.token;
+        void manager.refresh().catch(() => {});
+      }
 
       // 2 minutes (120s) warning threshold
       if (remainingSecs <= 120 && remainingSecs > 0) {

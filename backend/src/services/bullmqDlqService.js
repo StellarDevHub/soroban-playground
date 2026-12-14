@@ -1,9 +1,6 @@
 import Redis from 'ioredis';
 import { Queue, QueueEvents, Worker } from 'bullmq';
-import {
-  classifyJobError,
-  isNonRetryableError,
-} from '../workers/jobErrors.js';
+import { classifyJobError, isNonRetryableError } from '../workers/jobErrors.js';
 
 const DEFAULT_QUEUE_PREFIX = process.env.BULLMQ_QUEUE_PREFIX || 'bull';
 const DEFAULT_MAX_ATTEMPTS = Number.parseInt(

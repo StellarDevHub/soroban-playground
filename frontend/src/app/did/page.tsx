@@ -25,9 +25,9 @@ import {
 import DidCredentialCard from "@/components/DidCredentialCard";
 import type {
   VerifiableCredential,
+  CredentialSubject,
   CardColorScheme,
-} from "@/components/DidCredentialCard";
-import type { CredentialSubject } from "@/types/did";
+} from "@/types/did";
 
 // ---------------------------------------------------------------------------
 // Sample / demo credential factory

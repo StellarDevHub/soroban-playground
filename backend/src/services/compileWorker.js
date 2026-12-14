@@ -29,7 +29,8 @@ parentPort.on('message', async (job) => {
   await fs.mkdir(sandbox.cargoTargetDir, { recursive: true });
 
   try {
-    const rawCargoToml = job.cargoToml || buildCargoToml(job.dependencies || {});
+    const rawCargoToml =
+      job.cargoToml || buildCargoToml(job.dependencies || {});
     const cargoToml = sanitizeCargoTomlForSandbox(rawCargoToml);
     await fs.writeFile(
       path.join(sandbox.crateRoot, 'Cargo.toml'),

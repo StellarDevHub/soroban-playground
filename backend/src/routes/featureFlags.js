@@ -16,7 +16,12 @@ function validateFlagKey(key) {
 }
 
 function validateRolloutPct(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 100
+  );
 }
 
 function validateEnvironment(env) {
@@ -58,13 +63,22 @@ router.post(
       );
     }
     if (!validateRolloutPct(rollout_pct)) {
-      throw createHttpError(400, 'rollout_pct must be a number between 0 and 100');
+      throw createHttpError(
+        400,
+        'rollout_pct must be a number between 0 and 100'
+      );
     }
     if (!validateEnvironment(environment)) {
-      throw createHttpError(400, `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`);
+      throw createHttpError(
+        400,
+        `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`
+      );
     }
     if (!validateSegments(segments)) {
-      throw createHttpError(400, `segments must be an array of: ${[...SEGMENTS].join(', ')}`);
+      throw createHttpError(
+        400,
+        `segments must be an array of: ${[...SEGMENTS].join(', ')}`
+      );
     }
 
     const flag = await featureFlagService.createFlag({
@@ -98,13 +112,22 @@ router.patch(
       req.body ?? {};
 
     if (rollout_pct !== undefined && !validateRolloutPct(rollout_pct)) {
-      throw createHttpError(400, 'rollout_pct must be a number between 0 and 100');
+      throw createHttpError(
+        400,
+        'rollout_pct must be a number between 0 and 100'
+      );
     }
     if (!validateEnvironment(environment)) {
-      throw createHttpError(400, `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`);
+      throw createHttpError(
+        400,
+        `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`
+      );
     }
     if (segments !== undefined && !validateSegments(segments)) {
-      throw createHttpError(400, `segments must be an array of: ${[...SEGMENTS].join(', ')}`);
+      throw createHttpError(
+        400,
+        `segments must be an array of: ${[...SEGMENTS].join(', ')}`
+      );
     }
 
     const flag = await featureFlagService.updateFlag(req.params.key, {
@@ -139,7 +162,10 @@ router.post(
       req.body ?? {};
 
     if (!validateEnvironment(environment)) {
-      throw createHttpError(400, `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`);
+      throw createHttpError(
+        400,
+        `environment must be one of: ${[...ENVIRONMENTS].join(', ')}`
+      );
     }
 
     const enabled = await featureFlagService.evaluate(req.params.key, {

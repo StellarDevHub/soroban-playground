@@ -22,8 +22,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
-    Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, Bytes,
+    BytesN, Env, Symbol,
 };
 
 const SPONSOR_KEY: Symbol = symbol_short!("SPONSOR");
@@ -137,7 +137,9 @@ impl GasSponsorTank {
         env.storage().instance().set(&TOTAL_RESERVES_KEY, &0i128);
         env.storage().instance().set(&INITIALIZED_KEY, &true);
         // Sensible drainage-prevention defaults.
-        env.storage().instance().set(&BUCKET_CAP_KEY, &max_gas_per_tx);
+        env.storage()
+            .instance()
+            .set(&BUCKET_CAP_KEY, &max_gas_per_tx);
         env.storage().instance().set(&REFILL_RATE_KEY, &1i128);
         env.storage()
             .instance()
@@ -378,10 +380,7 @@ impl GasSponsorTank {
     }
 
     fn refill_rate(env: &Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&REFILL_RATE_KEY)
-            .unwrap_or(1)
+        env.storage().instance().get(&REFILL_RATE_KEY).unwrap_or(1)
     }
 
     /// Loads the bucket for `(user, target)`, refilling it for elapsed time.
@@ -427,7 +426,7 @@ impl GasSponsorTank {
     /// Builds the relayer attestation preimage:
     ///
     /// ```text
-    /// b"GST1" || user(32) || target(32) || method(32) || max_fee_be(16) || nonce_be(8)
+    /// b"GST1" || user_xdr || target_xdr || method_xdr || max_fee_be(16) || nonce_be(8)
     /// ```
     fn attestation_preimage(
         env: &Env,
@@ -438,9 +437,9 @@ impl GasSponsorTank {
         nonce: u64,
     ) -> Bytes {
         let mut preimage = Bytes::from_slice(env, ATTESTATION_DOMAIN);
-        preimage.append(&Bytes::from_array(env, &user.to_string().into_bytes()));
-        preimage.append(&Bytes::from_array(env, &target.to_string().into_bytes()));
-        preimage.append(&Bytes::from_array(env, &method.to_string().into_bytes()));
+        preimage.append(&user.to_xdr(env));
+        preimage.append(&target.to_xdr(env));
+        preimage.append(&method.to_xdr(env));
         preimage.append(&Bytes::from_array(env, &max_fee.to_be_bytes()));
         preimage.append(&Bytes::from_array(env, &nonce.to_be_bytes()));
         preimage
@@ -469,7 +468,8 @@ impl GasSponsorTank {
         }
 
         let preimage = Self::attestation_preimage(env, user, target, method, max_fee, nonce);
-        env.crypto().ed25519_verify(&public_key, &preimage, signature);
+        env.crypto()
+            .ed25519_verify(&public_key, &preimage, signature);
 
         env.storage().persistent().set(&nonce_key, &nonce);
         Ok(())
@@ -671,11 +671,12 @@ mod tests {
 
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::testutils::{Address as _, Ledger};
 
     #[test]
     fn test_deposit_and_reserve() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -691,6 +692,7 @@ mod tests {
     #[test]
     fn test_sponsor_call_success() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -703,12 +705,12 @@ mod tests {
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
 
-        client.deposit(&dapp, &500000).unwrap();
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.set_quota(&sponsor, &user, &100000).unwrap();
+        client.deposit(&dapp, &500000);
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.set_quota(&sponsor, &user, &100000);
 
-        let res = client.sponsor_call(&dapp, &user, &target, &method, &10000);
+        let res = client.try_sponsor_call(&dapp, &user, &target, &method, &10000);
         assert!(res.is_ok());
         assert_eq!(client.get_reserve(&dapp), 500000 - 10000);
         assert_eq!(
@@ -720,6 +722,7 @@ mod tests {
     #[test]
     fn test_sponsor_call_not_whitelisted() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -731,14 +734,15 @@ mod tests {
         let user = Address::generate(&env);
         let target = Address::generate(&env);
 
-        client.deposit(&dapp, &500000).unwrap();
-        let res = client.sponsor_call(&dapp, &user, &target, &symbol_short!("transfer"), &1000);
+        client.deposit(&dapp, &500000);
+        let res = client.try_sponsor_call(&dapp, &user, &target, &symbol_short!("transfer"), &1000);
         assert!(res.is_err());
     }
 
     #[test]
     fn test_sponsor_call_quota_exceeded() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -751,21 +755,20 @@ mod tests {
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
 
-        client.deposit(&dapp, &500000).unwrap();
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.set_quota(&sponsor, &user, &5000).unwrap();
+        client.deposit(&dapp, &500000);
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.set_quota(&sponsor, &user, &5000);
 
-        client
-            .sponsor_call(&dapp, &user, &target, &method, &3000)
-            .unwrap();
-        let res = client.sponsor_call(&dapp, &user, &target, &method, &3000);
+        client.sponsor_call(&dapp, &user, &target, &method, &3000);
+        let res = client.try_sponsor_call(&dapp, &user, &target, &method, &3000);
         assert!(res.is_err()); // 3000+3000 > 5000 quota
     }
 
     #[test]
     fn test_sponsor_call_insufficient_reserves() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -778,18 +781,19 @@ mod tests {
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
 
-        client.deposit(&dapp, &1000).unwrap();
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.set_quota(&sponsor, &user, &100000).unwrap();
+        client.deposit(&dapp, &1000);
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.set_quota(&sponsor, &user, &100000);
 
-        let res = client.sponsor_call(&dapp, &user, &target, &method, &50000);
+        let res = client.try_sponsor_call(&dapp, &user, &target, &method, &50000);
         assert!(res.is_err());
     }
 
     #[test]
     fn test_sponsor_call_max_gas_exceeded() {
         let env = Env::default();
+        env.mock_all_auths();
         let contract = GasSponsorTank;
         let id = env.register_contract(None, contract);
         let client = GasSponsorTankClient::new(&env, &id);
@@ -802,34 +806,29 @@ mod tests {
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
 
-        client.deposit(&dapp, &500000).unwrap();
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
+        client.deposit(&dapp, &500000);
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
 
-        let res = client.sponsor_call(&dapp, &user, &target, &method, &2000);
+        let res = client.try_sponsor_call(&dapp, &user, &target, &method, &2000);
         assert!(res.is_err());
     }
 
     // ── Rate limiting / drainage prevention ─────────────────────────────────
 
     /// Registers a relayer keypair and returns its signing key.
-    fn setup_relayer(
-        env: &Env,
-        client: &GasSponsorTankClient,
-        sponsor: &Address,
-    ) -> SigningKey {
+    fn setup_relayer(env: &Env, client: &GasSponsorTankClient, sponsor: &Address) -> SigningKey {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let public_key = BytesN::from_array(env, &signing.verifying_key().to_bytes());
         let relayer = Address::generate(env);
-        client
-            .set_relayer(sponsor, &relayer, &public_key)
-            .unwrap();
+        client.set_relayer(sponsor, &relayer, &public_key);
         signing
     }
 
     /// The exact preimage the contract verifies:
-    /// `b"GST1" || user || target || method || max_fee_be || nonce_be`.
+    /// `b"GST1" || user_xdr || target_xdr || method_xdr || max_fee_be || nonce_be`.
     fn signing_message(
+        env: &Env,
         user: &Address,
         target: &Address,
         method: &Symbol,
@@ -838,9 +837,9 @@ mod tests {
     ) -> std::vec::Vec<u8> {
         let mut msg = std::vec::Vec::new();
         msg.extend_from_slice(ATTESTATION_DOMAIN);
-        msg.extend_from_slice(user.to_string().as_bytes());
-        msg.extend_from_slice(target.to_string().as_bytes());
-        msg.extend_from_slice(method.to_string().as_bytes());
+        msg.extend(user.to_xdr(env).iter());
+        msg.extend(target.to_xdr(env).iter());
+        msg.extend(method.to_xdr(env).iter());
         msg.extend_from_slice(&max_fee.to_be_bytes());
         msg.extend_from_slice(&nonce.to_be_bytes());
         msg
@@ -855,7 +854,7 @@ mod tests {
         max_fee: i128,
         nonce: u64,
     ) -> BytesN<64> {
-        let msg = signing_message(user, target, method, max_fee, nonce);
+        let msg = signing_message(env, user, target, method, max_fee, nonce);
         let sig = signing.sign(&msg);
         BytesN::from_array(env, &sig.to_bytes())
     }
@@ -871,9 +870,9 @@ mod tests {
 
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.deposit(&sponsor, &500000).unwrap();
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.deposit(&sponsor, &500000);
 
         let user = Address::generate(&env);
         let sig = BytesN::from_array(&env, &[0u8; 64]);
@@ -892,14 +891,14 @@ mod tests {
 
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.deposit(&sponsor, &500000).unwrap();
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.deposit(&sponsor, &500000);
         let signing = setup_relayer(&env, &client, &sponsor);
 
         // Bucket of 10_000 units, refilling 1 unit/second.
-        client.set_rate_limit(&sponsor, &10_000, &1).unwrap();
-        client.set_daily_cap(&sponsor, &1_000_000).unwrap();
+        client.set_rate_limit(&sponsor, &10_000, &1);
+        client.set_daily_cap(&sponsor, &1_000_000);
 
         let user = Address::generate(&env);
         assert_eq!(client.get_bucket_tokens(&user, &target), 10_000);
@@ -907,9 +906,7 @@ mod tests {
         // Drain the bucket in a tight loop.
         for nonce in 1..=10u64 {
             let sig = sign(&env, &signing, &user, &target, &method, 1000, nonce);
-            client
-                .sponsor_transaction(&user, &target, &method, &1000, &nonce, &sig)
-                .unwrap();
+            client.sponsor_transaction(&user, &target, &method, &1000, &nonce, &sig);
         }
         assert_eq!(client.get_bucket_tokens(&user, &target), 0);
 
@@ -922,9 +919,7 @@ mod tests {
         env.ledger().set_timestamp(1000);
         assert_eq!(client.get_bucket_tokens(&user, &target), 1000);
         let sig = sign(&env, &signing, &user, &target, &method, 1000, 12);
-        client
-            .sponsor_transaction(&user, &target, &method, &1000, &12, &sig)
-            .unwrap();
+        client.sponsor_transaction(&user, &target, &method, &1000, &12, &sig);
     }
 
     #[test]
@@ -940,19 +935,17 @@ mod tests {
         let target_b = Address::generate(&env);
         let method = symbol_short!("transfer");
         for t in [&target_a, &target_b] {
-            client.whitelist_contract(&sponsor, t).unwrap();
-            client.whitelist_method(&sponsor, t, &method).unwrap();
+            client.whitelist_contract(&sponsor, t);
+            client.whitelist_method(&sponsor, t, &method);
         }
-        client.deposit(&sponsor, &500000).unwrap();
+        client.deposit(&sponsor, &500000);
         let signing = setup_relayer(&env, &client, &sponsor);
-        client.set_rate_limit(&sponsor, &1000, &1).unwrap();
-        client.set_daily_cap(&sponsor, &1_000_000).unwrap();
+        client.set_rate_limit(&sponsor, &1000, &1);
+        client.set_daily_cap(&sponsor, &1_000_000);
 
         let user = Address::generate(&env);
         let sig = sign(&env, &signing, &user, &target_a, &method, 1000, 1);
-        client
-            .sponsor_transaction(&user, &target_a, &method, &1000, &1, &sig)
-            .unwrap();
+        client.sponsor_transaction(&user, &target_a, &method, &1000, &1, &sig);
         assert_eq!(client.get_bucket_tokens(&user, &target_a), 0);
         // Target B still has a full bucket.
         assert_eq!(client.get_bucket_tokens(&user, &target_b), 1000);
@@ -969,18 +962,16 @@ mod tests {
 
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.deposit(&sponsor, &500000).unwrap();
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.deposit(&sponsor, &500000);
         let signing = setup_relayer(&env, &client, &sponsor);
-        client.set_rate_limit(&sponsor, &1_000_000, &1).unwrap();
-        client.set_daily_cap(&sponsor, &5000).unwrap();
+        client.set_rate_limit(&sponsor, &1_000_000, &1);
+        client.set_daily_cap(&sponsor, &5000);
 
         let user = Address::generate(&env);
         let sig = sign(&env, &signing, &user, &target, &method, 3000, 1);
-        client
-            .sponsor_transaction(&user, &target, &method, &3000, &1, &sig)
-            .unwrap();
+        client.sponsor_transaction(&user, &target, &method, &3000, &1, &sig);
         assert_eq!(client.get_daily_usage(&user, &0), 3000);
 
         let sig = sign(&env, &signing, &user, &target, &method, 3000, 2);
@@ -999,21 +990,19 @@ mod tests {
 
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.deposit(&sponsor, &100_000).unwrap();
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.deposit(&sponsor, &100_000);
         let signing = setup_relayer(&env, &client, &sponsor);
-        client.set_rate_limit(&sponsor, &1_000_000, &1).unwrap();
-        client.set_daily_cap(&sponsor, &1_000_000).unwrap();
+        client.set_rate_limit(&sponsor, &1_000_000, &1);
+        client.set_daily_cap(&sponsor, &1_000_000);
 
         assert!(!client.is_circuit_breaker_open(&sponsor));
 
         let user = Address::generate(&env);
         // Spend down to 9_000 (< 10% of the 100_000 high-water mark).
         let sig = sign(&env, &signing, &user, &target, &method, 91_000, 1);
-        client
-            .sponsor_transaction(&user, &target, &method, &91_000, &1, &sig)
-            .unwrap();
+        client.sponsor_transaction(&user, &target, &method, &91_000, &1, &sig);
         assert_eq!(client.get_reserve(&sponsor), 9_000);
         assert!(client.is_circuit_breaker_open(&sponsor));
 
@@ -1022,7 +1011,7 @@ mod tests {
         assert_eq!(res, Err(Ok(Error::CircuitBreakerOpen)));
 
         // Topping the tank back up closes the breaker.
-        client.deposit(&sponsor, &100_000).unwrap();
+        client.deposit(&sponsor, &100_000);
         assert!(!client.is_circuit_breaker_open(&sponsor));
     }
 
@@ -1037,16 +1026,14 @@ mod tests {
 
         let target = Address::generate(&env);
         let method = symbol_short!("transfer");
-        client.whitelist_contract(&sponsor, &target).unwrap();
-        client.whitelist_method(&sponsor, &target, &method).unwrap();
-        client.deposit(&sponsor, &500000).unwrap();
+        client.whitelist_contract(&sponsor, &target);
+        client.whitelist_method(&sponsor, &target, &method);
+        client.deposit(&sponsor, &500000);
         let signing = setup_relayer(&env, &client, &sponsor);
 
         let user = Address::generate(&env);
         let sig = sign(&env, &signing, &user, &target, &method, 1000, 5);
-        client
-            .sponsor_transaction(&user, &target, &method, &1000, &5, &sig)
-            .unwrap();
+        client.sponsor_transaction(&user, &target, &method, &1000, &5, &sig);
         let res = client.try_sponsor_transaction(&user, &target, &method, &1000, &5, &sig);
         assert_eq!(res, Err(Ok(Error::AttestationReplayed)));
     }

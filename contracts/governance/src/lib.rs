@@ -19,18 +19,37 @@ mod types;
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, BytesN, Env, String};
 
 use crate::storage::{
-    balance_at, checkpoint_count, clear_pending_upgrade, get_balance, get_deposit,
+    balance_at, checkpoint_count, clear_pending_upgrade, get_admin, get_balance, get_deposit,
     get_exec_delay, get_pending_upgrade as storage_get_pending_upgrade, get_proposal,
     get_proposal_count, get_quorum_bps, get_total_supply, get_voting_period, has_voted,
     is_initialized, record_balance_checkpoint, record_delegate_checkpoint, record_vote,
-    remove_delegate, resolve_delegate, resolve_delegate_at, set_admin, set_balance,
-    set_delegate, set_deposit, set_exec_delay, set_pending_upgrade, set_proposal,
-    set_proposal_count, set_quorum_bps, set_total_supply, set_voting_period,
+    remove_delegate, resolve_delegate, resolve_delegate_at, set_admin, set_balance, set_delegate,
+    set_deposit, set_exec_delay, set_pending_upgrade, set_proposal, set_proposal_count,
+    set_quorum_bps, set_total_supply, set_voting_period,
 };
 use crate::types::{Error, InstanceKey, Proposal, ProposalStatus, UpgradePending, VoteChoice};
 
 #[contract]
 pub struct Governance;
+
+fn ensure_initialized(env: &Env) -> Result<(), Error> {
+    if is_initialized(env) {
+        Ok(())
+    } else {
+        Err(Error::NotInitialized)
+    }
+}
+
+fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
+    match get_admin(env) {
+        Ok(configured) if configured == *admin => Ok(()),
+        _ => Err(Error::Unauthorized),
+    }
+}
+
+fn voting_power(env: &Env, addr: &Address) -> i128 {
+    get_balance(env, addr)
+}
 
 #[contractimpl]
 impl Governance {
@@ -258,7 +277,9 @@ impl Governance {
         ensure_initialized(&env)?;
         admin.require_auth();
         require_admin(&env, &admin)?;
-        env.storage().instance().set(&InstanceKey::Guardian, &guardian);
+        env.storage()
+            .instance()
+            .set(&InstanceKey::Guardian, &guardian);
         Ok(())
     }
 
@@ -286,7 +307,8 @@ impl Governance {
         }
         proposal.status = ProposalStatus::Cancelled;
         set_proposal(&env, &proposal);
-        env.events().publish((symbol_short!("vetoed"),), proposal_id);
+        env.events()
+            .publish((symbol_short!("vetoed"),), proposal_id);
         Ok(())
     }
 
@@ -425,4 +447,35 @@ impl Governance {
         Ok(())
     }
 
+    // ── Getters ───────────────────────────────────────────────────────────────
 
+    pub fn get_balance(env: Env, addr: Address) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        Ok(get_balance(&env, &addr))
+    }
+
+    pub fn get_total_supply(env: Env) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        Ok(get_total_supply(&env))
+    }
+
+    pub fn get_proposal_count(env: Env) -> Result<u32, Error> {
+        ensure_initialized(&env)?;
+        Ok(get_proposal_count(&env))
+    }
+
+    pub fn get_proposal(env: Env, proposal_id: u32) -> Result<Proposal, Error> {
+        ensure_initialized(&env)?;
+        get_proposal(&env, proposal_id)
+    }
+
+    pub fn get_delegate(env: Env, addr: Address) -> Result<Address, Error> {
+        ensure_initialized(&env)?;
+        Ok(resolve_delegate(&env, &addr))
+    }
+
+    pub fn get_voting_power(env: Env, addr: Address) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        Ok(voting_power(&env, &addr))
+    }
+}

@@ -14,7 +14,9 @@ export const WASM_TARGET = 'wasm32-unknown-unknown';
 
 const SEMVER_EXACT_REGEX = /^\d+\.\d+\.\d+$/;
 const ALLOWED_OPT_LEVELS = new Set(['z', 's', '0', '1', '2', '3']);
-const WASM_MAGIC_HEADER = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const WASM_MAGIC_HEADER = Buffer.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+]);
 
 export const DEFAULT_RELEASE_PROFILE = Object.freeze({
   optLevel: 'z',
@@ -66,7 +68,11 @@ export class DeterministicCompileError extends Error {
 }
 
 export function resolveBuildEnvironment(input = {}) {
-  if (input !== null && input !== undefined && (typeof input !== 'object' || Array.isArray(input))) {
+  if (
+    input !== null &&
+    input !== undefined &&
+    (typeof input !== 'object' || Array.isArray(input))
+  ) {
     throw new DeterministicCompileError(
       'INVALID_BUILD_ENV',
       'buildEnv must be a plain object'
@@ -74,7 +80,9 @@ export function resolveBuildEnvironment(input = {}) {
   }
 
   const envInput = input || {};
-  const rustcVersion = String(envInput.rustcVersion || DEFAULT_RUSTC_VERSION).trim();
+  const rustcVersion = String(
+    envInput.rustcVersion || DEFAULT_RUSTC_VERSION
+  ).trim();
   const pinned = PINNED_BUILD_ENVIRONMENTS[rustcVersion];
   if (!pinned) {
     throw new DeterministicCompileError(
@@ -401,7 +409,9 @@ function defaultDockerRunner(args, { timeoutMs = 60000 } = {}) {
     child.on('close', (code) => {
       clearTimeout(timer);
       if (timedOut) {
-        reject(new Error(`Deterministic compilation timed out after ${timeoutMs}ms`));
+        reject(
+          new Error(`Deterministic compilation timed out after ${timeoutMs}ms`)
+        );
         return;
       }
       if (code !== 0) {
@@ -475,8 +485,7 @@ export async function compileDeterministic({
       cargoToml,
     });
 
-    const wasmBytes =
-      runResult?.wasmBytes || (await fs.readFile(wasmOutPath));
+    const wasmBytes = runResult?.wasmBytes || (await fs.readFile(wasmOutPath));
     const wasmHash = sha256Hex(wasmBytes);
     const sorobanSpec = extractSorobanMetadataAndSpec(wasmBytes);
 

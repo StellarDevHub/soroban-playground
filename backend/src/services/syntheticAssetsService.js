@@ -44,7 +44,12 @@ function positiveNumber(value, fallback) {
  * Calculate a time-aware EMA. A time delta of one time constant moves 63.2%
  * toward the new price, independent of the update frequency.
  */
-export function calculateEma(previousPrice, currentPrice, elapsedMs, timeConstantMs) {
+export function calculateEma(
+  previousPrice,
+  currentPrice,
+  elapsedMs,
+  timeConstantMs
+) {
   if (
     !Number.isFinite(previousPrice) ||
     !Number.isFinite(currentPrice) ||
@@ -61,7 +66,11 @@ export function calculateEma(previousPrice, currentPrice, elapsedMs, timeConstan
 }
 
 export function relativePriceDeviation(price, benchmark) {
-  if (!Number.isFinite(price) || !Number.isFinite(benchmark) || benchmark <= 0) {
+  if (
+    !Number.isFinite(price) ||
+    !Number.isFinite(benchmark) ||
+    benchmark <= 0
+  ) {
     throw new TypeError('Price and benchmark must be finite positive numbers');
   }
   return Math.abs(price - benchmark) / benchmark;
@@ -352,10 +361,7 @@ class SyntheticAssetsService {
       const previousEma = await this.getPriceEma(assetSymbol);
       let smoothedPrice = spotPrice;
       if (previousEma) {
-        const deviation = relativePriceDeviation(
-          spotPrice,
-          previousEma.price
-        );
+        const deviation = relativePriceDeviation(spotPrice, previousEma.price);
         if (deviation > this.maxPriceDeviation) {
           const error = new Error(
             `Price update for ${assetSymbol} deviates ${(deviation * 100).toFixed(2)}% from its EMA benchmark`

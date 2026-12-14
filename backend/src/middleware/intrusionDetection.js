@@ -17,8 +17,8 @@ export const SCORE_KEY_PREFIX = 'ids:score:';
 export const BLOCK_KEY_PREFIX = 'ids:block:';
 
 // 24-hour decay window so an attacker cannot reset by waiting a few minutes.
-export const DEFAULT_BLOCK_TTL_SECONDS = 86_400;    // 24 h
-export const DEFAULT_SCORE_WINDOW_SECONDS = 86_400;  // 24 h
+export const DEFAULT_BLOCK_TTL_SECONDS = 86_400; // 24 h
+export const DEFAULT_SCORE_WINDOW_SECONDS = 86_400; // 24 h
 
 // Automatic jailing threshold: 100 penalty points (BACKEND-237).
 export const DEFAULT_SCORE_THRESHOLD = 100;
@@ -83,11 +83,13 @@ export const SIGNATURES = [
  */
 export function sanitiseForLog(value) {
   if (value === null || value === undefined) return '(null)';
-  return String(value)
-    .replace(/[\r\n\x00]/g, '_')
-    // Strip ANSI escape sequences to prevent terminal hijacking via logs
-    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
-    .slice(0, 200);
+  return (
+    String(value)
+      .replace(/[\r\n\x00]/g, '_')
+      // Strip ANSI escape sequences to prevent terminal hijacking via logs
+      .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+      .slice(0, 200)
+  );
 }
 
 // ---------------------------------------------------------------------------

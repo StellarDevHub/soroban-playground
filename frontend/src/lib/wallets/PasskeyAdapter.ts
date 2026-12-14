@@ -487,7 +487,7 @@ export class PasskeyAdapter implements WalletAdapter {
       publicKey: {
         rp: { id: this.rpId, name: this.rpName },
         user: {
-          id: userId,
+          id: userId as BufferSource,
           name: opts.displayName,
           displayName: opts.displayName,
         },
@@ -619,7 +619,7 @@ export class PasskeyAdapter implements WalletAdapter {
     const allowCredentials: PublicKeyCredentialDescriptor[] = storedCredId
       ? [
           {
-            id: fromBase64Url(storedCredId),
+            id: fromBase64Url(storedCredId) as BufferSource,
             type: "public-key",
           },
         ]
@@ -727,7 +727,7 @@ export class PasskeyAdapter implements WalletAdapter {
     // choice — matching what __check_auth receives as `signature_payload`.
     const xdrBytes =
       typeof xdr === "string" ? fromHex(toHexFromBase64(xdr)) : xdr;
-    const challengeBuffer = await crypto.subtle.digest("SHA-256", xdrBytes);
+    const challengeBuffer = await crypto.subtle.digest("SHA-256", xdrBytes as BufferSource);
     const challenge = new Uint8Array(challengeBuffer);
 
     const assertion = await navigator.credentials.get({
@@ -736,7 +736,7 @@ export class PasskeyAdapter implements WalletAdapter {
         rpId: this.rpId,
         allowCredentials: [
           {
-            id: fromBase64Url(storedCredId),
+            id: fromBase64Url(storedCredId) as BufferSource,
             type: "public-key",
           },
         ],

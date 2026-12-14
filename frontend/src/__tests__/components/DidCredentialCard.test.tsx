@@ -253,7 +253,9 @@ describe("generateQrSvg", () => {
   });
 
   it("throws when input exceeds version-10 byte capacity", () => {
-    const huge = "X".repeat(300);
+    // Version 40-M byte capacity is 4737; VP payloads legitimately exceed
+    // version 10, so the throw only triggers beyond the maximum version.
+    const huge = "X".repeat(5000);
     expect(() => generateQrSvg(huge)).toThrow(/too long for QR version/);
   });
 });
@@ -568,9 +570,11 @@ describe("DidCredentialCard wallet export", () => {
     // Stub URL.createObjectURL / revokeObjectURL for download helper
     global.URL.createObjectURL = jest.fn(() => "blob:mock");
     global.URL.revokeObjectURL = jest.fn();
-    // Stub document.createElement("a") click
-    jest.spyOn(document.body, "appendChild").mockImplementation((el) => el);
-    jest.spyOn(document.body, "removeChild").mockImplementation((el) => el);
+    // Stub document.createElement("a") click. Spy without replacing the
+    // implementation: a no-op appendChild would detach the rendered tree
+    // from document.body and hide it from Testing Library queries.
+    jest.spyOn(document.body, "appendChild");
+    jest.spyOn(document.body, "removeChild");
   });
 
   afterEach(() => {

@@ -7,7 +7,10 @@ export async function up(knex) {
   if (await knex.schema.hasTable('audit_log')) {
     const hasActor = await knex.schema.hasColumn('audit_log', 'actor');
     const hasPrevHash = await knex.schema.hasColumn('audit_log', 'prev_hash');
-    const hasRecordHash = await knex.schema.hasColumn('audit_log', 'record_hash');
+    const hasRecordHash = await knex.schema.hasColumn(
+      'audit_log',
+      'record_hash'
+    );
 
     await knex.schema.alterTable('audit_log', (table) => {
       if (!hasActor) {
@@ -54,7 +57,10 @@ export async function down(knex) {
     await knex.raw(`DROP INDEX IF EXISTS idx_audit_log_record_hash`);
     const hasActor = await knex.schema.hasColumn('audit_log', 'actor');
     const hasPrevHash = await knex.schema.hasColumn('audit_log', 'prev_hash');
-    const hasRecordHash = await knex.schema.hasColumn('audit_log', 'record_hash');
+    const hasRecordHash = await knex.schema.hasColumn(
+      'audit_log',
+      'record_hash'
+    );
 
     await knex.schema.alterTable('audit_log', (table) => {
       if (hasRecordHash) table.dropColumn('record_hash');

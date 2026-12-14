@@ -129,7 +129,10 @@ class JwtRevocationService {
         ]);
       } else if (typeof db === 'function') {
         // Knex-style instance fallback.
-        row = await db('users').select('token_version').where({ id: userId }).first();
+        row = await db('users')
+          .select('token_version')
+          .where({ id: userId })
+          .first();
       }
       if (!row || row.token_version == null) return null;
       const version = Number(row.token_version);

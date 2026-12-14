@@ -227,7 +227,12 @@ describe('AuditService cryptographic hash chaining and hourly root anchoring', (
 
   test('verifyAuditRecords rejects records with missing hashes', () => {
     const result = verifyAuditRecords([
-      { id: 1, action: 'test', actor: 'alice', timestamp: '2026-11-25T00:00:00.000Z' },
+      {
+        id: 1,
+        action: 'test',
+        actor: 'alice',
+        timestamp: '2026-11-25T00:00:00.000Z',
+      },
     ]);
     expect(result.valid).toBe(false);
     expect(result.reason).toMatch(/Missing record_hash/i);

@@ -256,11 +256,11 @@ class FeatureFlagService {
     const environment =
       updates.environment !== undefined
         ? updates.environment
-        : flag.environment ?? null;
+        : (flag.environment ?? null);
     const segments =
       updates.segments !== undefined
         ? JSON.stringify(updates.segments ?? [])
-        : flag.segments ?? '[]';
+        : (flag.segments ?? '[]');
 
     await db.run(
       'UPDATE feature_flags SET enabled = ?, rollout_pct = ?, description = ?, environment = ?, segments = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?',
