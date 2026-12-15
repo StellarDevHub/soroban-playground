@@ -80,6 +80,21 @@ pub fn set_protocol_fee_balance(env: &Env, balance: i128) {
         .set(&InstanceKey::ProtocolFeeBalance, &balance);
 }
 
+// ── Pool creator fee split ────────────────────────────────────────────────────
+
+pub fn get_creator_fee_share_bps(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&InstanceKey::CreatorFeeShareBps)
+        .unwrap_or(5000) // default 50% of fees to pool creator
+}
+
+pub fn set_creator_fee_share_bps(env: &Env, bps: i128) {
+    env.storage()
+        .instance()
+        .set(&InstanceKey::CreatorFeeShareBps, &bps);
+}
+
 // ── Pools ─────────────────────────────────────────────────────────────────────
 
 pub fn set_pool(env: &Env, pool: &Pool) {
@@ -94,6 +109,7 @@ pub fn get_pool(env: &Env, id: u32) -> Result<Pool, Error> {
         .get(&DataKey::Pool(id))
         .ok_or(Error::PoolNotFound)
 }
+
 
 // ── Pool NFT slots ────────────────────────────────────────────────────────────
 
