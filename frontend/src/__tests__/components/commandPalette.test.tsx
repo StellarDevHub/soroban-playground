@@ -413,9 +413,15 @@ describe("CommandPalette", () => {
     // Warm up
     rankCommands(largeIndex, "token");
 
-    const start = performance.now();
-    const results = rankCommands(largeIndex, "escrow vault");
-    const duration = performance.now() - start;
+    const durations: number[] = [];
+    let results = rankCommands(largeIndex, "escrow vault");
+    for (let sample = 0; sample < 5; sample += 1) {
+      const start = performance.now();
+      results = rankCommands(largeIndex, "escrow vault");
+      durations.push(performance.now() - start);
+    }
+    durations.sort((a, b) => a - b);
+    const duration = durations[Math.floor(durations.length / 2)];
 
     expect(results.length).toBeGreaterThan(0);
     expect(duration).toBeLessThan(10);

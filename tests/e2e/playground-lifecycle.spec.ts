@@ -231,7 +231,7 @@ test.describe("playground lifecycle", () => {
       timeout: 60_000,
     });
 
-    const card = page.getByTestId("template-card-hello-world");
+    const card = page.getByTestId("template-card-hello-world").first();
     await expect(card).toBeVisible();
     await card.getByRole("link", { name: "Open in IDE" }).click();
 

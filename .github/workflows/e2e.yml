@@ -57,6 +57,24 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
 
+      # The backend compiles user crates with Cargo offline. Its generated
+      # manifest has no lockfile, so warm the shared registry with the
+      # Soroban SDK dependency graph before the E2E compile request runs.
+      - name: Prefetch E2E contract dependencies
+        run: |
+          mkdir -p /tmp/soroban-e2e-prefetch/src
+          cat > /tmp/soroban-e2e-prefetch/Cargo.toml <<'EOF'
+          [package]
+          name = "soroban-e2e-prefetch"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          soroban-sdk = "21.7.7"
+          EOF
+          printf '#![no_std]\n' > /tmp/soroban-e2e-prefetch/src/lib.rs
+          cargo fetch --manifest-path /tmp/soroban-e2e-prefetch/Cargo.toml
+
       - name: Install Stellar CLI
         uses: stellar/stellar-cli@v28.0.0
         with:

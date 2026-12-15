@@ -44,7 +44,13 @@ export function isApplePlatform(override?: boolean): boolean {
  * Detect the platform type.
  */
 export function detectPlatform(isMacOverride?: boolean): PlatformType {
-  if (isApplePlatform(isMacOverride)) return "mac";
+  // An explicit override fully determines the result. In particular, false
+  // represents the Windows side of the cross-platform shortcut API even when
+  // the test host itself reports Linux.
+  if (typeof isMacOverride === "boolean") {
+    return isMacOverride ? "mac" : "windows";
+  }
+  if (isApplePlatform()) return "mac";
   if (typeof navigator !== "undefined") {
     const userAgent = navigator.userAgent || "";
     if (/linux/i.test(userAgent)) return "linux";

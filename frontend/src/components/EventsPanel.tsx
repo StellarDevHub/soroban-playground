@@ -220,6 +220,13 @@ export function EventsPanel({
     const from = startLedger === "" ? undefined : Number(startLedger);
     const to = endLedger === "" ? undefined : Number(endLedger);
 
+    // Avoid walking a large live event buffer when the user has not applied
+    // any filters. This is the common view and keeps virtualized rendering
+    // work proportional to the visible rows rather than the retained history.
+    if (!contract && !topic && from === undefined && to === undefined && !eventType) {
+      return capped;
+    }
+
     return capped.filter((event) => {
       if (event.type !== "event") return true;
       if (contract && !event.contract_id.toLowerCase().includes(contract)) {

@@ -84,9 +84,11 @@ test.describe("contract lifecycle", () => {
     expect(res.ok()).toBeTruthy();
     const body = (await res.json()) as {
       success: boolean;
+      error?: string;
+      logs?: string[];
       artifact?: { name: string; sizeBytes: number; path?: string };
     };
-    expect(body.success).toBe(true);
+    expect(body.success, body.error || body.logs?.join("\n")).toBe(true);
     expect(body.artifact?.name).toMatch(/\.wasm$/);
     expect(body.artifact?.sizeBytes).toBeGreaterThan(8);
   });
