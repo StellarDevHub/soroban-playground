@@ -233,7 +233,12 @@ test.describe("playground lifecycle", () => {
 
     const card = page.getByTestId("template-card-hello-world").first();
     await expect(card).toBeVisible();
-    await card.getByRole("link", { name: "Open in IDE" }).click();
+    await card.getByRole("button", { name: "Fork in IDE" }).click();
+
+    const forkModal = page.getByTestId("template-fork-modal");
+    await expect(forkModal).toBeVisible();
+    await forkModal.getByTestId("option-replace-current").click();
+    await forkModal.getByTestId("confirm-fork-button").click();
 
     await expect(page).toHaveURL(/template=hello-world/);
     await expect(page.getByTestId("loaded-template").first()).toHaveText(
