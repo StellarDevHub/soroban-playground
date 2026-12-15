@@ -278,8 +278,8 @@ export default function TemplateLibraryPage() {
 
                     {/* Community Rating & Forks */}
                     <div className="flex items-center justify-between text-xs text-gray-500 mb-3 pt-2 border-t border-gray-100">
-                      <span className="flex items-center gap-1 text-amber-800 font-medium">
-                        <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
+                      <span className="flex items-center gap-1 text-gray-900 font-medium">
+                        <Star className="w-3.5 h-3.5 fill-amber-700 text-amber-700" />
                         {template.communityRating ?? 4.8}
                         <span className="text-[10px] text-gray-600">
                           ({template.ratingCount ?? 120})
