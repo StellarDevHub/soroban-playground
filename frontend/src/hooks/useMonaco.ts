@@ -268,12 +268,47 @@ export function useMonaco({
             },
           });
 
-          const worker = new Worker(new URL("../workers/rust-analyzer.worker.ts", import.meta.url));
-          workerRef.current = worker;
+          const languageWorker = createRustLanguageWorkerClient({
+            createWorker: createRustLanguageWorkerTransport,
+            onStatusChange: setLanguageServiceStatus,
+            onDiagnostics: (uri, diagnostics) => {
+              const activeModel = modelRef.current;
+              const activeMonaco = monacoRef.current;
+              if (
+                !activeModel ||
+                !activeMonaco ||
+                activeModel.uri.toString() !== uri
+              ) {
+                return;
+              }
+
+              const markers: monaco.editor.IMarker[] = diagnostics.map(
+                (diagnostic) => ({
+                  severity:
+                    diagnostic.severity === "error"
+                      ? activeMonaco.MarkerSeverity.Error
+                      : diagnostic.severity === "warning"
+                        ? activeMonaco.MarkerSeverity.Warning
+                        : activeMonaco.MarkerSeverity.Info,
+                  startLineNumber: diagnostic.startLineNumber,
+                  startColumn: diagnostic.startColumn,
+                  endLineNumber: diagnostic.endLineNumber,
+                  endColumn: diagnostic.endColumn,
+                  message: diagnostic.message,
+                  source: "soroban-rust",
+                }),
+              );
+              activeMonaco.editor.setModelMarkers(
+                activeModel,
+                "rustAnalyzer",
+                markers,
+              );
+            },
+          });
           scope.track({
             kind: "worker",
-            label: "rust analyzer worker",
-            teardown: () => worker.terminate(),
+            label: "Rust language server MessagePort client",
+            teardown: () => languageWorker.dispose(),
           });
 
           if (model) {
@@ -288,33 +323,6 @@ export function useMonaco({
             });
           }
 
-          worker.onmessage = (event: MessageEvent) => {
-            const { uri, diagnostics } = event.data;
-            if (!modelRef.current || modelRef.current.uri.toString() !== uri) {
-              return;
-            }
-
-            const markers: monaco.editor.IMarker[] = diagnostics.map((diagnostic: any) => ({
-              severity:
-                diagnostic.severity === "error"
-                  ? monacoAPI!.MarkerSeverity.Error
-                  : diagnostic.severity === "warning"
-                    ? monacoAPI!.MarkerSeverity.Warning
-                    : monacoAPI!.MarkerSeverity.Info,
-              startLineNumber: diagnostic.startLineNumber,
-              startColumn: diagnostic.startColumn,
-              endLineNumber: diagnostic.endLineNumber,
-              endColumn: diagnostic.endColumn,
-              message: diagnostic.message,
-            }));
-
-            monacoAPI!.editor.setModelMarkers(
-              modelRef.current,
-              "rustAnalyzer",
-              markers,
-            );
-          };
-
           const contentListener = editor.onDidChangeModelContent(() => {
             if (modelRef.current) {
               monacoAPI!.editor.setModelMarkers(modelRef.current, "rustfmt", []);
@@ -322,10 +330,13 @@ export function useMonaco({
             const currentValue = modelRef.current?.getValue();
             if (currentValue !== undefined) {
               onChangeRef.current(currentValue);
-              workerRef.current?.postMessage({
-                uri: modelRef.current?.uri.toString(),
-                code: currentValue,
-              });
+              const currentModel = modelRef.current;
+              if (currentModel) {
+                languageWorker.analyze(
+                  currentModel.uri.toString(),
+                  currentValue,
+                );
+              }
             }
           });
           if (contentListener) {
@@ -337,10 +348,10 @@ export function useMonaco({
           }
 
           if (modelRef.current) {
-            workerRef.current.postMessage({
-              uri: modelRef.current.uri.toString(),
-              code: modelRef.current.getValue(),
-            });
+            languageWorker.analyze(
+              modelRef.current.uri.toString(),
+              modelRef.current.getValue(),
+            );
           }
         } catch (error) {
           console.error("Failed to initialize Monaco editor", error);
@@ -370,10 +381,6 @@ export function useMonaco({
         if (stopObservingTheme) {
           stopObservingTheme();
           stopObservingTheme = undefined;
-        }
-        if (workerRef.current) {
-          workerRef.current.terminate();
-          workerRef.current = null;
         }
         if (editorRef.current) {
           editorRef.current.dispose();
