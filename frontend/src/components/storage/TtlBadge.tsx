@@ -63,7 +63,7 @@ export const TtlBadge: React.FC<TtlBadgeProps> = ({
           </span>
         </span>
         {showDetails && (
-          <span className="text-[10px] text-red-400/80 font-mono mt-0.5">
+          <span className="text-[10px] text-red-300 font-mono mt-0.5">
             Expires #{liveUntilLedgerSeq.toLocaleString()}
           </span>
         )}

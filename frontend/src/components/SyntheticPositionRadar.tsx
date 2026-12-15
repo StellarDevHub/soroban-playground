@@ -453,7 +453,12 @@ export default function SyntheticPositionRadar({
         {/* Radar Chart Display */}
         <div className="flex flex-col items-center justify-center rounded-xl border border-slate-800/80 bg-slate-950/40 p-3">
           <div className="relative h-[280px] w-full max-w-[340px]">
-            <Radar data={radarData} options={radarOptions} />
+            <Radar
+              data={radarData}
+              options={radarOptions}
+              role="img"
+              aria-label="Synthetic position risk radar showing collateral health and liquidation risk"
+            />
           </div>
           <div className="mt-2 flex items-center justify-center gap-4 text-[11px] text-slate-400">
             <span className="flex items-center gap-1">

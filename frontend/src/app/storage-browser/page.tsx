@@ -392,8 +392,14 @@ export default function StorageBrowserPage() {
 
             {/* Durability Filter */}
             <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-gray-400 text-xs">Durability:</span>
+              <label
+                htmlFor="storage-durability-filter"
+                className="text-gray-400 text-xs"
+              >
+                Durability:
+              </label>
               <select
+                id="storage-durability-filter"
                 value={durabilityFilter}
                 onChange={(e) => setDurabilityFilter(e.target.value)}
                 className="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1 text-xs text-gray-200 outline-none"
@@ -407,8 +413,11 @@ export default function StorageBrowserPage() {
 
             {/* TTL Filter */}
             <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-gray-400 text-xs">TTL Status:</span>
+              <label htmlFor="storage-ttl-filter" className="text-gray-400 text-xs">
+                TTL Status:
+              </label>
               <select
+                id="storage-ttl-filter"
                 value={ttlFilter}
                 onChange={(e) => setTtlFilter(e.target.value)}
                 className="bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-1 text-xs text-gray-200 outline-none"
