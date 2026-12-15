@@ -41,9 +41,9 @@ export function TransactionList() {
   return (
     <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-8 shadow-2xl">
       <div className="flex items-center justify-between mb-6">
-        <h3 className="text-2xl font-semibold text-white">
+        <h2 className="text-2xl font-semibold text-white">
           Recent Transactions
-        </h3>
+        </h2>
         <div className="flex items-center gap-2">
           <div
             className={`w-2 h-2 rounded-full ${isConnected ? "bg-green-500 animate-pulse" : "bg-red-500"}`}
