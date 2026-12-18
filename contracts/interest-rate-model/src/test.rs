@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::types::{CurveType, RateTier};
+use crate::types::{CurveType, Error, RateTier};
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     vec, Address, Env, Vec,
@@ -506,4 +506,97 @@ fn test_set_tiered_rates_panics_before_init() {
     // Not initialized yet — get_admin() returns None, so this must panic
     // ("Not initialized"), not silently accept the tiers.
     client.set_tiered_rates(&admin, &tiers);
+}
+
+// ── Governance bounds / timelock / delta (issue #2343) ───────────────────────
+
+#[test]
+fn test_initialize_rejects_out_of_bounds_config() {
+    let (env, admin, client) = setup();
+    // base too high
+    let res = client.try_initialize(&admin, &5_000u32, &2_000u32, &10_000u32, &CurveType::Linear);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_propose_config_rejects_out_of_envelope() {
+    let (env, admin, client) = setup();
+    client.initialize(&admin, &500u32, &2_000u32, &10_000u32, &CurveType::Linear);
+
+    // multiplier too large
+    let res = client.try_propose_config(
+        &admin,
+        &500u32,
+        &60_000u32,
+        &10_000u32,
+        &CurveType::Linear,
+    );
+    assert_eq!(res, Err(Ok(Error::ParamOutOfBounds)));
+
+    // max rate too small
+    let res = client.try_propose_config(&admin, &500u32, &2_000u32, &50u32, &CurveType::Linear);
+    assert_eq!(res, Err(Ok(Error::ParamOutOfBounds)));
+
+    // base greater than max
+    let res = client.try_propose_config(&admin, &1_500u32, &2_000u32, &1_000u32, &CurveType::Linear);
+    assert_eq!(res, Err(Ok(Error::ParamOutOfBounds)));
+}
+
+#[test]
+fn test_propose_config_rejects_delta_too_large() {
+    let (env, admin, client) = setup();
+    client.initialize(&admin, &500u32, &2_000u32, &10_000u32, &CurveType::Linear);
+
+    // base delta 600 > 500
+    let res = client.try_propose_config(
+        &admin,
+        &1_100u32,
+        &2_000u32,
+        &10_000u32,
+        &CurveType::Linear,
+    );
+    assert_eq!(res, Err(Ok(Error::DeltaTooLarge)));
+}
+
+#[test]
+fn test_timelocked_config_apply_only_after_delay() {
+    let (env, admin, client) = setup();
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.initialize(&admin, &500u32, &2_000u32, &10_000u32, &CurveType::Linear);
+
+    let eta = client.propose_config(&admin, &600u32, &2_100u32, &10_100u32, &CurveType::Linear);
+    assert_eq!(eta, 1_000 + PARAM_TIMELOCK_SECS);
+
+    // Cannot apply before delay
+    let early = client.try_apply_config(&admin);
+    assert_eq!(early, Err(Ok(Error::TimelockNotExpired)));
+
+    // Still cannot apply just before eta
+    env.ledger().with_mut(|l| l.timestamp = eta - 1);
+    let early2 = client.try_apply_config(&admin);
+    assert_eq!(early2, Err(Ok(Error::TimelockNotExpired)));
+
+    // Applies at eta
+    env.ledger().with_mut(|l| l.timestamp = eta);
+    let applied = client.apply_config(&admin);
+    assert_eq!(applied.base_rate_bps, 600);
+    assert_eq!(applied.multiplier_bps, 2_100);
+    assert_eq!(applied.max_rate_bps, 10_100);
+
+    let cfg = client.get_config().unwrap();
+    assert_eq!(cfg.base_rate_bps, 600);
+    assert!(client.get_pending_config().is_none());
+}
+
+#[test]
+fn test_pending_config_is_publicly_visible() {
+    let (env, admin, client) = setup();
+    env.ledger().with_mut(|l| l.timestamp = 5_000);
+    client.initialize(&admin, &500u32, &2_000u32, &10_000u32, &CurveType::Linear);
+    client.propose_config(&admin, &400u32, &1_900u32, &9_900u32, &CurveType::Linear);
+
+    let pending = client.get_pending_config().unwrap();
+    assert_eq!(pending.activate_at, 5_000 + PARAM_TIMELOCK_SECS);
+    assert_eq!(pending.config.base_rate_bps, 400);
+    assert_eq!(pending.proposed_by, admin);
 }

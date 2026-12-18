@@ -3,7 +3,7 @@
 
 use soroban_sdk::{Address, Env, Vec};
 
-use crate::types::{DataKey, InterestRateConfig, RateSnapshot, RateTier};
+use crate::types::{DataKey, InterestRateConfig, PendingConfig, RateSnapshot, RateTier};
 
 // ── Initialization & Admin ─────────────────────────────────────────────────
 
@@ -31,6 +31,18 @@ pub fn get_config(env: &Env) -> Option<InterestRateConfig> {
 
 pub fn set_config(env: &Env, config: &InterestRateConfig) {
     env.storage().instance().set(&DataKey::Config, config);
+}
+
+pub fn get_pending_config(env: &Env) -> Option<PendingConfig> {
+    env.storage().instance().get(&DataKey::PendingConfig)
+}
+
+pub fn set_pending_config(env: &Env, pending: &PendingConfig) {
+    env.storage().instance().set(&DataKey::PendingConfig, pending);
+}
+
+pub fn clear_pending_config(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingConfig);
 }
 
 // ── Tiers (for tiered rate models) ─────────────────────────────────────────

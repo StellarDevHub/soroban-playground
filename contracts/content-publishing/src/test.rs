@@ -120,6 +120,143 @@ fn cannot_self_tip_or_self_subscribe() {
     );
 
     assert_eq!(
+        client.try_tip(&author, &id, &10_i128).err().unwrap().unwrap(),
+        Error::SelfTipForbidden
+    );
+    assert_eq!(
+        client
+            .try_subscribe(&author, &author, &1_u32)
+            .err()
+            .unwrap()
+            .unwrap(),
+        Error::SelfSubscribeForbidden
+    );
+}
+
+#[test]
+fn hash_chained_edit_history_and_verification() {
+    let (env, _admin, client) = setup();
+    let author = Address::generate(&env);
+    client.register_author(
+        &author,
+        &String::from_str(&env, "Author"),
+        &String::from_str(&env, "bio"),
+        &0_i128,
+        &86_400u64,
+    );
+
+    let h1 = hash(&env, 1);
+    let id = client.publish(
+        &author,
+        &String::from_str(&env, "v1"),
+        &h1,
+        &false,
+    );
+
+    let h2 = hash(&env, 2);
+    let v2 = client.edit_article(&author, &id, &String::from_str(&env, "v2"), &h2);
+    assert_eq!(v2, 2);
+
+    let h3 = hash(&env, 3);
+    let v3 = client.edit_article(&author, &id, &String::from_str(&env, "v3"), &h3);
+    assert_eq!(v3, 3);
+
+    // Full history is reconstructable
+    let history = client.get_history(&id);
+    assert_eq!(history.len(), 3);
+    assert_eq!(history.get(0).unwrap().version, 1);
+    assert_eq!(history.get(0).unwrap().prev_hash, BytesN::from_array(&env, &[0u8; 32]));
+    assert_eq!(history.get(0).unwrap().content_hash, h1);
+    assert_eq!(history.get(1).unwrap().version, 2);
+    assert_eq!(history.get(1).unwrap().prev_hash, h1);
+    assert_eq!(history.get(1).unwrap().content_hash, h2);
+    assert_eq!(history.get(2).unwrap().version, 3);
+    assert_eq!(history.get(2).unwrap().prev_hash, h2);
+    assert_eq!(history.get(2).unwrap().content_hash, h3);
+
+    // verify_chain reports valid
+    let verification = client.verify_chain(&id);
+    assert!(verification.valid);
+    assert!(!verification.fork_detected);
+    assert_eq!(verification.versions, 3);
+    assert_eq!(verification.head_hash, h3);
+
+    // old versions remain retrievable by hash (silent rewrite is detectable)
+    let v1 = client.get_version_by_hash(&h1).unwrap();
+    assert_eq!(v1.version, 1);
+    assert_eq!(v1.content_hash, h1);
+}
+
+#[test]
+fn silent_rewrite_attempt_is_detectable() {
+    let (env, _admin, client) = setup();
+    let author = Address::generate(&env);
+    client.register_author(
+        &author,
+        &String::from_str(&env, "Author"),
+        &String::from_str(&env, "bio"),
+        &0_i128,
+        &86_400u64,
+    );
+
+    let h1 = hash(&env, 1);
+    let id = client.publish(&author, &String::from_str(&env, "v1"), &h1, &false);
+    let h2 = hash(&env, 2);
+    client.edit_article(&author, &id, &String::from_str(&env, "v2"), &h2);
+
+    // Tamper directly with stored version 1 (simulate silent rewrite attempt).
+    let contract_id = client.address.clone();
+    env.as_contract(&contract_id, || {
+        let mut v1: ArticleVersion = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Version(id, 1))
+            .unwrap();
+        v1.content_hash = hash(&env, 99);
+        env.storage().persistent().set(&DataKey::Version(id, 1), &v1);
+    });
+
+    let verification = client.verify_chain(&id);
+    assert!(!verification.valid);
+    assert!(verification.fork_detected);
+}
+
+#[test]
+fn moderation_pinned_to_version_hash() {
+    let (env, admin, client) = setup();
+    let author = Address::generate(&env);
+    client.register_author(
+        &author,
+        &String::from_str(&env, "Author"),
+        &String::from_str(&env, "bio"),
+        &0_i128,
+        &86_400u64,
+    );
+
+    let h1 = hash(&env, 1);
+    let id = client.publish(&author, &String::from_str(&env, "v1"), &h1, &false);
+    let h2 = hash(&env, 2);
+    client.edit_article(&author, &id, &String::from_str(&env, "v2"), &h2);
+
+    client.moderate_version(
+        &admin,
+        &id,
+        &h1,
+        &1u32,
+        &String::from_str(&env, "takedown-v1"),
+    );
+
+    let decision = client.get_moderation(&h1).unwrap();
+    assert_eq!(decision.article_id, id);
+    assert_eq!(decision.version_hash, h1);
+    assert_eq!(decision.action, 1);
+
+    // moderation is pinned to v1 hash, not v2
+    assert!(client.get_moderation(&h2).is_none());
+}
+
+
+    assert_eq!(
         client.try_tip(&author, &id, &10).err().unwrap().unwrap(),
         Error::SelfTipForbidden
     );

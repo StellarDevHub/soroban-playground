@@ -743,3 +743,158 @@ fn multiple_pause_unpause_cycles() {
         f.client.do_action(&user);
     }
 }
+
+// ── Granular pause / partial-pause matrix (issue #2344) ─────────────────────
+
+use crate::types::PauseGroup;
+use crate::SHORT_PAUSE_WINDOW_SECS;
+
+fn pause_group_unilateral(f: &Fixture, group: PauseGroup, reason: u32) {
+    f.client.pause_group(&f.guardian, &group, &reason);
+}
+
+#[test]
+fn unilateral_group_pause_auto_expires() {
+    let f = setup();
+    pause_group_unilateral(&f, PauseGroup::Deposits, 101);
+    assert!(f.client.is_group_paused(&PauseGroup::Deposits));
+    assert!(f.client.paused());
+
+    advance_time(&f.env, SHORT_PAUSE_WINDOW_SECS + 1);
+    assert!(!f.client.is_group_paused(&PauseGroup::Deposits));
+    assert!(!f.client.paused());
+}
+
+#[test]
+fn guardian_quorum_required_for_extended_pause() {
+    let f = setup();
+    let only_one = {
+        let mut v = Vec::new(&f.env);
+        v.push_back(f.guardian.clone());
+        v
+    };
+    assert_eq!(
+        f.client
+            .try_pause_group_extended(&only_one, &PauseGroup::Borrows, &7, &0),
+        Err(Ok(Error::InsufficientSignatures))
+    );
+
+    // quorum (2 guardians) succeeds and can be indefinite
+    let mut quorum = Vec::new(&f.env);
+    let guardians = f.client.get_guardians();
+    quorum.push_back(guardians.get(0).unwrap());
+    quorum.push_back(guardians.get(1).unwrap());
+    let expires = f
+        .client
+        .pause_group_extended(&quorum, &PauseGroup::Borrows, &7, &0);
+    assert_eq!(expires, 0);
+    assert!(f.client.is_group_paused(&PauseGroup::Borrows));
+
+    // does not auto-expire
+    advance_time(&f.env, SHORT_PAUSE_WINDOW_SECS + 10_000);
+    assert!(f.client.is_group_paused(&PauseGroup::Borrows));
+}
+
+#[test]
+fn deposit_blocked_only_when_deposits_group_paused() {
+    let f = setup();
+    let user = Address::generate(&f.env);
+
+    // Pause borrows/liquidations/transfers only - deposits should still work.
+    pause_group_unilateral(&f, PauseGroup::Borrows, 1);
+    pause_group_unilateral(&f, PauseGroup::Liquidations, 2);
+    pause_group_unilateral(&f, PauseGroup::Transfers, 3);
+    assert!(!f.client.is_group_paused(&PauseGroup::Deposits));
+    f.client.deposit(&user, &100);
+    assert_eq!(f.client.balance(&user), 100);
+
+    // Pause deposits - deposit should fail, but balance view still works.
+    pause_group_unilateral(&f, PauseGroup::Deposits, 4);
+    assert_eq!(
+        f.client.try_deposit(&user, &1),
+        Err(Ok(Error::GroupPaused))
+    );
+    assert_eq!(f.client.balance(&user), 100); // view never pausable
+}
+
+#[test]
+fn emergency_withdraw_remains_available_under_all_pause_combinations() {
+    let f = setup();
+    let user = Address::generate(&f.env);
+    setup_token(&f, &user, 1_000);
+    f.client.deposit(&user, &500);
+
+    // Apply every pause combination: all groups paused.
+    pause_group_unilateral(&f, PauseGroup::Deposits, 10);
+    pause_group_unilateral(&f, PauseGroup::Borrows, 11);
+    pause_group_unilateral(&f, PauseGroup::Liquidations, 12);
+    pause_group_unilateral(&f, PauseGroup::Transfers, 13);
+    assert!(f.client.is_group_paused(&PauseGroup::Deposits));
+    assert!(f.client.is_group_paused(&PauseGroup::Borrows));
+    assert!(f.client.is_group_paused(&PauseGroup::Liquidations));
+    assert!(f.client.is_group_paused(&PauseGroup::Transfers));
+
+    // User exit must still work after the emergency delay.
+    advance_time(&f.env, EMERGENCY_WITHDRAW_DELAY_SECS + 1);
+    let withdrawn = f.client.emergency_withdraw(&user);
+    assert_eq!(withdrawn, 500);
+    assert_eq!(f.client.balance(&user), 0); // view still works
+}
+
+#[test]
+fn partial_pause_matrix_views_and_exits_never_blocked() {
+    let f = setup();
+    let user = Address::generate(&f.env);
+    setup_token(&f, &user, 1_000);
+    f.client.deposit(&user, &200);
+
+    let groups = [
+        PauseGroup::Deposits,
+        PauseGroup::Borrows,
+        PauseGroup::Liquidations,
+        PauseGroup::Transfers,
+    ];
+
+    // Pause each group individually and confirm views/exits are unaffected.
+    for (i, group) in groups.iter().enumerate() {
+        // reset by unpausing via admin quorum where needed; easier to use fresh state per iteration
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, EmergencyPause);
+        let client = EmergencyPauseClient::new(&env, &id);
+        let admins = addresses(&env, 3);
+        let guardian = Address::generate(&env);
+        client.initialize(&admins, &2);
+        let mut guardian_quorum = Vec::new(&env);
+        // add two guardians
+        let g1 = Address::generate(&env);
+        let g2 = Address::generate(&env);
+        client.add_guardian(&signers(&env, &admins, 2), &g1);
+        client.add_guardian(&signers(&env, &admins, 2), &g2);
+        let user = Address::generate(&env);
+
+        // setup token balance
+        let token_admin = admins.get(0).unwrap();
+        let token_id = env.register_stellar_asset_contract_v2(token_admin).address();
+        client.set_token(&signers(&env, &admins, 2), &token_id);
+        StellarAssetClient::new(&env, &token_id).mint(&user, &1_000);
+        client.deposit(&user, &200);
+
+        // pause only this group
+        client.pause_group(&g1, group, &((i as u32) + 1));
+        assert!(client.is_group_paused(group));
+
+        // views never pausable
+        assert_eq!(client.balance(&user), 200);
+        let _ = client.get_token();
+        let _ = client.paused();
+        let _ = client.get_admins();
+        let _ = client.get_guardians();
+
+        // emergency withdraw remains available after delay (user exit)
+        env.ledger().with_mut(|l| l.timestamp += EMERGENCY_WITHDRAW_DELAY_SECS + 1);
+        let withdrawn = client.emergency_withdraw(&user);
+        assert_eq!(withdrawn, 200);
+        assert_eq!(client.balance(&user), 0);
+    }
+}
