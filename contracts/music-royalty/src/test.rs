@@ -473,3 +473,46 @@ fn rejects_unknown_song() {
         Error::SongNotFound
     );
 }
+
+#[test]
+fn micro_royalty_carry_forward_preserves_long_run_payout_equality() {
+    let (env, client, artist) = setup();
+    let song_id = SdkString::from_str(&env, "song-micro");
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let splits = vec![
+        &env,
+        Split { account: a1.clone(), share: 3333 },
+        Split { account: a2.clone(), share: 6667 },
+    ];
+    client.register_song(&artist, &song_id, &SdkString::from_str(&env, "Micro"), &splits);
+    client.configure_royalty_policy(&artist, &1i128, &0u64);
+
+    // Deterministic pseudo-random stream sequence (property-style over many inputs).
+    let mut seed: u64 = 0xC0FFEE;
+    let mut total: i128 = 0;
+    for _ in 0..200 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let amount = ((seed % 9) + 1) as i128; // 1..9 stroop-scale units
+        total += amount;
+        client.credit_stream_royalty(&song_id, &amount);
+    }
+
+    let _ = client.settle_payee_royalty(&song_id, &a1);
+    let _ = client.settle_payee_royalty(&song_id, &a2);
+    let e1 = client.get_payee_entitlement_info(&song_id, &a1).unwrap();
+    let e2 = client.get_payee_entitlement_info(&song_id, &a2).unwrap();
+
+    // Long-run exact entitlement equality per payee.
+    assert_eq!(e1.settled_total + e1.pending_units, total * 3333 / 10000);
+    assert_eq!(e2.settled_total + e2.pending_units, total * 6667 / 10000);
+
+    // No value lost: settled + pending whole units plus carried remainders equals exact total.
+    assert_eq!(
+        (e1.settled_total + e1.pending_units) * 10000
+            + e1.carry_numerator
+            + (e2.settled_total + e2.pending_units) * 10000
+            + e2.carry_numerator,
+        total * 10000
+    );
+}

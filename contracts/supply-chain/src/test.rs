@@ -353,3 +353,66 @@ fn test_no_sla_means_normal_temperature() {
     assert!(log.is_some());
     assert_eq!(log.unwrap().status, TemperatureLogStatus::Normal);
 }
+
+#[test]
+fn test_custody_chain_rejects_forged_insertion() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let shipper = Address::generate(&env);
+    let receiver = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    let product_id = client.register_product(&owner, &String::from_str(&env, "Lot Product"), &111u64);
+    let lot_hash = 777u64;
+    client.register_lot(&admin, &product_id, &lot_hash, &owner);
+
+    // Legitimate transfer extends endorsement chain.
+    client.transfer_custody(
+        &owner, &shipper, &lot_hash, &lot_hash, &9001u64, &false,
+        &None, &None, &Some(shipper.clone()),
+    );
+    let state = client.get_custody_state_info(&lot_hash);
+    assert_eq!(state.current_custodian, shipper);
+    assert_eq!(state.last_transfer_hash, 9001u64);
+
+    // Forged insertion/diversion attempt: wrong previous hash (not chained) is rejected.
+    let forged = client.try_transfer_custody(
+        &shipper, &attacker, &lot_hash, &lot_hash, &9002u64, &false,
+        &None, &None, &Some(attacker.clone()),
+    );
+    assert_eq!(forged, Err(Ok(Error::InvalidEndorsement)));
+
+    // Forged insertion attempt: reusing previous hash as endorsement is rejected.
+    let counterfeit = client.try_transfer_custody(
+        &shipper, &receiver, &lot_hash, &9001u64, &9001u64, &false,
+        &None, &None, &Some(receiver.clone()),
+    );
+    assert_eq!(counterfeit, Err(Ok(Error::CounterfeitTransfer)));
+}
+
+#[test]
+fn test_regulated_lane_requires_countersignatures() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let shipper = Address::generate(&env);
+    let customs = Address::generate(&env);
+    let receiver = Address::generate(&env);
+    let product_id = client.register_product(&owner, &String::from_str(&env, "Regulated"), &222u64);
+    let lot_hash = 888u64;
+    client.register_lot(&admin, &product_id, &lot_hash, &owner);
+
+    // Missing countersignatures rejected.
+    let missing = client.try_transfer_custody(
+        &owner, &receiver, &lot_hash, &lot_hash, &7001u64, &true,
+        &Some(shipper.clone()), &None, &Some(receiver.clone()),
+    );
+    assert_eq!(missing, Err(Ok(Error::MissingCounterSignature)));
+
+    // Full multi-party handoff succeeds.
+    client.transfer_custody(
+        &owner, &receiver, &lot_hash, &lot_hash, &7001u64, &true,
+        &Some(shipper), &Some(customs), &Some(receiver.clone()),
+    );
+    let state = client.get_custody_state_info(&lot_hash);
+    assert_eq!(state.current_custodian, receiver);
+}

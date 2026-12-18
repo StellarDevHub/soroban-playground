@@ -36,6 +36,12 @@ pub enum Error {
     Overflow = 14,
     /// A license for this song and licensee does not exist.
     LicenseNotFound = 15,
+    /// Settlement would violate the configured dust threshold.
+    DustBelowThreshold = 16,
+    /// No entitlement is currently available for settlement.
+    NoPendingSettlement = 17,
+    /// Dormancy period has not elapsed for sweep.
+    DormancyNotReached = 18,
 }
 
 #[contracttype]
@@ -88,4 +94,33 @@ pub struct RevenueShare {
     pub distributed_revenue: i128,
     pub pending_distribution: i128,
     pub last_distribution_timestamp: u64,
+}
+
+/// Global policy for micro-royalty accounting.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoyaltyPolicy {
+    pub admin: Address,
+    /// Minimum amount that may be settled on-chain per payee.
+    pub dust_threshold: i128,
+    /// Seconds a sub-threshold balance must remain dormant before sweep.
+    pub dormancy_period_seconds: u64,
+}
+
+/// Per-payee off-transfer entitlement ledger with error-feedback remainder.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayeeEntitlement {
+    pub song_id: String,
+    pub payee: Address,
+    /// Settled total transferred/recognized for payout.
+    pub settled_total: i128,
+    /// Settled total that was actually swept as dormant dust.
+    pub swept_total: i128,
+    /// Whole units accrued but not yet settled.
+    pub pending_units: i128,
+    /// Remainder numerator carried forward (mod TOTAL_SHARE_BASIS_POINTS).
+    pub carry_numerator: i128,
+    pub last_accrual_at: u64,
+    pub last_settlement_at: u64,
 }

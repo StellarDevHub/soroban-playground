@@ -133,6 +133,41 @@ pub struct PenaltyRecord {
     pub recorded_by: Address,
 }
 
+/// Registry binding for a physical lot.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct LotRegistry {
+    pub product_id: u32,
+    pub lot_hash: u64,
+    pub issuer: Address,
+    pub issued_at: u64,
+    pub active: bool,
+}
+
+/// Current custody state; last_hash forms endorsement chain.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CustodyState {
+    pub lot_hash: u64,
+    pub current_custodian: Address,
+    pub last_transfer_hash: u64,
+    pub transfer_count: u32,
+}
+
+/// Endorsement-chained custody transfer.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CustodyTransfer {
+    pub lot_hash: u64,
+    pub index: u32,
+    pub from: Address,
+    pub to: Address,
+    pub prev_hash: u64,
+    pub endorsement_hash: u64,
+    pub timestamp: u64,
+    pub regulated_lane: bool,
+}
+
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -160,6 +195,14 @@ pub enum DataKey {
     TemperatureLog(u32, u64),
     /// Penalty record.
     Penalty(u32),
+    /// Physical lot registry by lot hash.
+    Lot(u64),
+    /// Custody state by lot hash.
+    CustodyState(u64),
+    /// Transfer record by lot hash and transfer index.
+    CustodyTransfer(u64, u32),
+    /// Transfer count by lot hash.
+    CustodyTransferCount(u64),
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -185,4 +228,10 @@ pub enum Error {
     InvalidTemperatureRange = 15,
     PenaltyNotFound = 16,
     InsufficientDeposit = 17,
+    LotNotRegistered = 18,
+    LotAlreadyRegistered = 19,
+    InvalidEndorsement = 20,
+    CounterfeitTransfer = 21,
+    MissingCounterSignature = 22,
+    NotCurrentCustodian = 23,
 }

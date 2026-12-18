@@ -29,6 +29,13 @@ pub enum Error {
     MathOverflow = 15,
     CancellationAlreadyRequested = 16,
     NoCancellationPending = 17,
+    DisputeNotFound = 18,
+    DisputeAlreadyExists = 19,
+    ArbitratorNotFound = 20,
+    ArbitratorAlreadyRegistered = 21,
+    InsufficientArbitratorStake = 22,
+    AppealWindowClosed = 23,
+    DisputeAlreadyResolved = 24,
 }
 
 #[contracttype]
@@ -94,6 +101,32 @@ pub struct Reputation {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Dispute {
+    pub job_id: u64,
+    pub opener: Address,
+    pub bond: i128,
+    pub reason_hash: u64,
+    pub opened_at: u64,
+    pub resolved: bool,
+    pub ruling_for_client: bool,
+    pub arbitrator: Option<Address>,
+    pub reasoning_hash: u64,
+    pub resolved_at: u64,
+    pub appeal_deadline: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Arbitrator {
+    pub addr: Address,
+    pub stake: i128,
+    pub slashed: i128,
+    pub cases_resolved: u32,
+    pub active: bool,
+}
+
+#[contracttype]
 enum DataKey {
     Admin,
     JobCount,
@@ -102,6 +135,10 @@ enum DataKey {
     Application(u64, Address),
     ApplicantList(u64),
     Reputation(Address),
+    Dispute(u64),
+    DisputeCount(Address),
+    Arbitrator(Address),
+    ArbitratorList,
 }
 
 #[contract]
@@ -621,7 +658,119 @@ impl FreelanceMarket {
                 total_earned: 0,
             })
     }
+
+    // ── Dispute / arbitration ────────────────────────────────────────────────
+
+    pub fn register_arbitrator(env: Env, arbitrator: Address, stake: i128) -> Result<(), Error> {
+        arbitrator.require_auth();
+        if stake <= 0 {
+            return Err(Error::InsufficientArbitratorStake);
+        }
+        if env.storage().persistent().has(&DataKey::Arbitrator(arbitrator.clone())) {
+            return Err(Error::ArbitratorAlreadyRegistered);
+        }
+        let record = Arbitrator { addr: arbitrator.clone(), stake, slashed: 0, cases_resolved: 0, active: true };
+        env.storage().persistent().set(&DataKey::Arbitrator(arbitrator.clone()), &record);
+        let mut list: Vec<Address> = env.storage().persistent().get(&DataKey::ArbitratorList).unwrap_or(Vec::new(&env));
+        list.push_back(arbitrator.clone());
+        env.storage().persistent().set(&DataKey::ArbitratorList, &list);
+        env.events().publish((symbol_short!("arb_reg"),), (arbitrator, stake));
+        Ok(())
+    }
+
+    pub fn get_arbitrator(env: Env, arbitrator: Address) -> Result<Arbitrator, Error> {
+        env.storage().persistent().get(&DataKey::Arbitrator(arbitrator)).ok_or(Error::ArbitratorNotFound)
+    }
+
+    /// Select highest-stake active arbitrator (bonded reputation/weight).
+    pub fn select_arbitrator(env: Env) -> Result<Address, Error> {
+        let list: Vec<Address> = env.storage().persistent().get(&DataKey::ArbitratorList).unwrap_or(Vec::new(&env));
+        let mut best: Option<Arbitrator> = None;
+        for addr in list.iter() {
+            if let Some(arb) = env.storage().persistent().get::<_, Arbitrator>(&DataKey::Arbitrator(addr.clone())) {
+                if arb.active && arb.stake > 0 && best.as_ref().map(|b| arb.stake > b.stake).unwrap_or(true) {
+                    best = Some(arb);
+                }
+            }
+        }
+        best.map(|b| b.addr).ok_or(Error::ArbitratorNotFound)
+    }
+
+    fn required_dispute_bond(job: &JobListing, prior_filings: u32) -> Result<i128, Error> {
+        let base = job.total_budget.checked_div(10).ok_or(Error::MathOverflow)?; // 10% of escrow
+        let escalation = base.checked_mul(prior_filings as i128).ok_or(Error::MathOverflow)?.checked_div(2).ok_or(Error::MathOverflow)?;
+        let bond = base.checked_add(escalation).ok_or(Error::MathOverflow)?;
+        Ok(if bond > 0 { bond } else { 1 })
+    }
+
+    pub fn open_dispute(env: Env, opener: Address, job_id: u64, reason_hash: u64, bond: i128) -> Result<i128, Error> {
+        opener.require_auth();
+        let job: JobListing = env.storage().persistent().get(&DataKey::Job(job_id)).ok_or(Error::JobNotFound)?;
+        if job.client != opener && job.selected_freelancer != Some(opener.clone()) { return Err(Error::Unauthorized); }
+        if env.storage().persistent().has(&DataKey::Dispute(job_id)) { return Err(Error::DisputeAlreadyExists); }
+        let prior: u32 = env.storage().persistent().get(&DataKey::DisputeCount(opener.clone())).unwrap_or(0);
+        let required = Self::required_dispute_bond(&job, prior)?;
+        if bond < required { return Err(Error::InsufficientStake); }
+        let dispute = Dispute {
+            job_id, opener: opener.clone(), bond, reason_hash, opened_at: env.ledger().timestamp(),
+            resolved: false, ruling_for_client: false, arbitrator: None, reasoning_hash: 0, resolved_at: 0, appeal_deadline: 0,
+        };
+        env.storage().persistent().set(&DataKey::Dispute(job_id), &dispute);
+        env.storage().persistent().set(&DataKey::DisputeCount(opener.clone()), &(prior + 1));
+        env.events().publish((symbol_short!("dis_open"),), (job_id, opener, bond, required));
+        Ok(required)
+    }
+
+    pub fn get_dispute(env: Env, job_id: u64) -> Result<Dispute, Error> {
+        env.storage().persistent().get(&DataKey::Dispute(job_id)).ok_or(Error::DisputeNotFound)
+    }
+
+    /// Resolve dispute; arbitrator has stake at risk. Publishes reasoning hash and appeal timeline.
+    pub fn resolve_dispute(env: Env, arbitrator_addr: Address, job_id: u64, ruling_for_client: bool, reasoning_hash: u64, appeal_window: u64) -> Result<(), Error> {
+        arbitrator_addr.require_auth();
+        let mut arb: Arbitrator = env.storage().persistent().get(&DataKey::Arbitrator(arbitrator_addr.clone())).ok_or(Error::ArbitratorNotFound)?;
+        if !arb.active || arb.stake <= 0 { return Err(Error::InsufficientArbitratorStake); }
+        let mut dispute: Dispute = env.storage().persistent().get(&DataKey::Dispute(job_id)).ok_or(Error::DisputeNotFound)?;
+        if dispute.resolved { return Err(Error::DisputeAlreadyResolved); }
+        let now = env.ledger().timestamp();
+        dispute.resolved = true;
+        dispute.ruling_for_client = ruling_for_client;
+        dispute.arbitrator = Some(arbitrator_addr.clone());
+        dispute.reasoning_hash = reasoning_hash;
+        dispute.resolved_at = now;
+        dispute.appeal_deadline = now.saturating_add(appeal_window);
+        arb.cases_resolved = arb.cases_resolved.saturating_add(1);
+        env.storage().persistent().set(&DataKey::Arbitrator(arbitrator_addr.clone()), &arb);
+        env.storage().persistent().set(&DataKey::Dispute(job_id), &dispute);
+        env.events().publish((symbol_short!("dis_res"),), (job_id, arbitrator_addr, ruling_for_client, reasoning_hash, dispute.appeal_deadline));
+        Ok(())
+    }
+
+    /// Overturn decision in appeal window; slashes arbitrator stake.
+    pub fn overturn_dispute(env: Env, admin: Address, job_id: u64, ruling_for_client: bool, reasoning_hash: u64) -> Result<i128, Error> {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).ok_or(Error::NotInitialized)?;
+        if stored_admin != admin { return Err(Error::Unauthorized); }
+        let mut dispute: Dispute = env.storage().persistent().get(&DataKey::Dispute(job_id)).ok_or(Error::DisputeNotFound)?;
+        if !dispute.resolved { return Err(Error::InvalidJobStatus); }
+        let now = env.ledger().timestamp();
+        if now > dispute.appeal_deadline { return Err(Error::AppealWindowClosed); }
+        let arbitrator_addr = dispute.arbitrator.clone().ok_or(Error::ArbitratorNotFound)?;
+        let mut arb: Arbitrator = env.storage().persistent().get(&DataKey::Arbitrator(arbitrator_addr.clone())).ok_or(Error::ArbitratorNotFound)?;
+        let slash = if arb.stake / 2 > 0 { arb.stake / 2 } else { arb.stake };
+        arb.stake = arb.stake.checked_sub(slash).ok_or(Error::MathOverflow)?;
+        arb.slashed = arb.slashed.checked_add(slash).ok_or(Error::MathOverflow)?;
+        if arb.stake == 0 { arb.active = false; }
+        dispute.ruling_for_client = ruling_for_client;
+        dispute.reasoning_hash = reasoning_hash;
+        dispute.resolved_at = now;
+        env.storage().persistent().set(&DataKey::Arbitrator(arbitrator_addr.clone()), &arb);
+        env.storage().persistent().set(&DataKey::Dispute(job_id), &dispute);
+        env.events().publish((symbol_short!("dis_over"),), (job_id, arbitrator_addr, slash, ruling_for_client, reasoning_hash));
+        Ok(slash)
+    }
 }
+
 
 #[cfg(test)]
 mod test {
@@ -800,5 +949,41 @@ mod test {
 
         let job = FreelanceMarket::get_job(env.clone(), job_id).unwrap();
         assert_eq!(job.status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn test_dispute_bond_scales_and_bribe_cost_exceeds_gain() {
+        let env = Env::default();
+        let admin = Address::generate(&env);
+        let client = Address::generate(&env);
+        let freelancer = Address::generate(&env);
+        let arbitrator = Address::generate(&env);
+        env.mock_all_auths();
+        FreelanceMarket::initialize(env.clone(), admin.clone()).unwrap();
+
+        let deadline = env.ledger().timestamp() + 5_000;
+        let escrow = 10_000i128;
+        let job_id = FreelanceMarket::create_job(
+            env.clone(), client.clone(), String::from_str(&env, "High Value"), escrow, 100, deadline, 2,
+        ).unwrap();
+        FreelanceMarket::apply(env.clone(), freelancer.clone(), job_id, 100).unwrap();
+        FreelanceMarket::hire_freelancer(env.clone(), client.clone(), job_id, freelancer.clone()).unwrap();
+
+        // Arbitrator stake is at risk and selected by bonded weight.
+        FreelanceMarket::register_arbitrator(env.clone(), arbitrator.clone(), 6_000).unwrap();
+        let selected = FreelanceMarket::select_arbitrator(env.clone()).unwrap();
+        assert_eq!(selected, arbitrator);
+
+        // Dispute bond scales to escrow value (10% base) and escalates on repeat filings.
+        let required = FreelanceMarket::open_dispute(env.clone(), client.clone(), job_id, 11, 1_000).unwrap();
+        assert_eq!(required, 1_000);
+        let dispute = FreelanceMarket::get_dispute(env.clone(), job_id).unwrap();
+        assert_eq!(dispute.bond, 1_000);
+
+        FreelanceMarket::resolve_dispute(env.clone(), arbitrator.clone(), job_id, true, 77, 100).unwrap();
+        let slashed = FreelanceMarket::overturn_dispute(env.clone(), admin, job_id, false, 88).unwrap();
+        // Economic property: bribing/ruling incorrectly costs >= expected gain from cheating a ruling.
+        let expected_gain = escrow / 2;
+        assert!(slashed + required >= expected_gain);
     }
 }

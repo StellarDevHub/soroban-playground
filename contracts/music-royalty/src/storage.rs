@@ -1,4 +1,4 @@
-use crate::types::{License, RevenueShare, Song, UsageRecord};
+use crate::types::{License, PayeeEntitlement, RevenueShare, RoyaltyPolicy, Song, UsageRecord};
 use soroban_sdk::{contracttype, Address, Env, String};
 
 #[contracttype]
@@ -13,6 +13,8 @@ pub enum DataKey {
     MusicMetadata(String),
     RightsAgreement(String, Address),
     SongPaymentToken(String),
+    RoyaltyPolicy,
+    PayeeEntitlement(String, Address),
 }
 
 pub fn is_initialized(env: &Env) -> bool {
@@ -71,4 +73,33 @@ pub fn set_revenue_share(env: &Env, song_id: String, share: &RevenueShare) {
     env.storage()
         .persistent()
         .set(&DataKey::RevenueShare(song_id), share);
+}
+
+pub fn get_royalty_policy(env: &Env) -> Option<RoyaltyPolicy> {
+    env.storage().instance().get(&DataKey::RoyaltyPolicy)
+}
+
+pub fn set_royalty_policy(env: &Env, policy: &RoyaltyPolicy) {
+    env.storage().instance().set(&DataKey::RoyaltyPolicy, policy);
+}
+
+pub fn get_payee_entitlement(
+    env: &Env,
+    song_id: String,
+    payee: Address,
+) -> Option<PayeeEntitlement> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PayeeEntitlement(song_id, payee))
+}
+
+pub fn set_payee_entitlement(
+    env: &Env,
+    song_id: String,
+    payee: Address,
+    entitlement: &PayeeEntitlement,
+) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::PayeeEntitlement(song_id, payee), entitlement);
 }
