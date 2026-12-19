@@ -10,6 +10,73 @@
 
 import { z } from 'zod';
 
+// ── Schema versioning & drift detection (issue #2374) ────────────────────────
+//
+// Every time a field is added, removed, or its constraint is tightened, bump
+// SCHEMA_VERSION.  Clients negotiate via the `X-Schema-Version` request header;
+// the middleware in validation.js surfaces a 409 when the versions diverge so
+// mixed-version deploys degrade explicitly rather than silently.
+//
+// `detectDrift(clientFields)` accepts the field-name set advertised by a client
+// (extracted from the same header) and returns a DriftReport describing any
+// fields that exist on one side but not the other.  The report is logged in CI
+// and optionally returned in a 409 body so the caller knows exactly which
+// fields caused the mismatch.
+
+export const SCHEMA_VERSION = '2';
+
+/**
+ * @typedef {{ added: string[], removed: string[] }} DriftReport
+ *
+ * `added`   — fields present in the backend schema but absent on the client.
+ * `removed` — fields the client declared that the backend no longer knows.
+ */
+
+/**
+ * Extract the flat set of top-level field names from a Zod object schema.
+ * Returns an empty Set for non-object schemas so callers can diff safely.
+ *
+ * @param {z.ZodTypeAny} schema
+ * @returns {Set<string>}
+ */
+export function schemaFieldNames(schema) {
+  if (schema instanceof z.ZodObject) {
+    return new Set(Object.keys(schema.shape));
+  }
+  if (schema instanceof z.ZodEffects) {
+    return schemaFieldNames(schema.innerType());
+  }
+  return new Set();
+}
+
+/**
+ * Compare the backend schema field set against a client-declared field set and
+ * return a DriftReport.  An empty `added` and `removed` list means no drift.
+ *
+ * @param {z.ZodTypeAny} schema  — the authoritative backend schema to check.
+ * @param {string[]} clientFields — field names the client claims to know about.
+ * @returns {DriftReport}
+ */
+export function detectDrift(schema, clientFields) {
+  const serverFields = schemaFieldNames(schema);
+  const clientSet = new Set(clientFields);
+
+  const added = [...serverFields].filter((f) => !clientSet.has(f));
+  const removed = [...clientSet].filter((f) => !serverFields.has(f));
+
+  return { added, removed };
+}
+
+/**
+ * Returns true when the given DriftReport has no divergences.
+ *
+ * @param {DriftReport} report
+ * @returns {boolean}
+ */
+export function isDriftFree(report) {
+  return report.added.length === 0 && report.removed.length === 0;
+}
+
 const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 // Stellar StrKey contract IDs: 'C' + 55 base32 characters.
 const CONTRACT_ID_RE = /^C[A-Z2-7]{55}$/;
