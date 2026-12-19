@@ -336,3 +336,112 @@ fn test_get_identity_not_found() {
     let result = client.try_get_identity(&owner);
     assert!(result.is_err());
 }
+
+// ── Expiry / grace / renewal (issue #2342) ───────────────────────────────────
+
+#[test]
+fn test_expiry_grace_and_post_grace_boundaries() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let class_id = 1u32;
+    client.set_class_config(&admin, &class_id, &100u64, &20u64);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.register_with_expiry(
+        &owner,
+        &n(&env, "Alice"),
+        &n(&env, "https://example.com/alice"),
+        &class_id,
+        &1_100u64,
+    );
+    client.verify(&owner);
+
+    // last valid (before expiry)
+    env.ledger().with_mut(|l| l.timestamp = 1_099);
+    assert!(client.is_verified(&owner));
+    assert!(!client.is_in_grace(&owner));
+    assert!(!client.is_expired(&owner));
+
+    // at expiry boundary: grace begins (expired but still readable)
+    env.ledger().with_mut(|l| l.timestamp = 1_100);
+    assert!(client.is_verified(&owner));
+    assert!(client.is_in_grace(&owner));
+    assert!(!client.is_expired(&owner));
+
+    // during grace
+    env.ledger().with_mut(|l| l.timestamp = 1_150);
+    assert!(client.is_valid_for_read(&owner));
+    assert!(client.is_in_grace(&owner));
+
+    // grace end boundary still valid
+    env.ledger().with_mut(|l| l.timestamp = 1_200);
+    assert!(client.is_verified(&owner));
+    assert!(!client.is_expired(&owner));
+
+    // post-grace rejection
+    env.ledger().with_mut(|l| l.timestamp = 1_201);
+    assert!(!client.is_verified(&owner));
+    assert!(!client.is_in_grace(&owner));
+    assert!(client.is_expired(&owner));
+}
+
+#[test]
+fn test_renewal_during_grace_preserves_credential_id_and_continuity() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let class_id = 2u32;
+    client.set_class_config(&admin, &class_id, &50u64, &10u64);
+
+    env.ledger().with_mut(|l| l.timestamp = 500);
+    client.register_with_expiry(
+        &owner,
+        &n(&env, "Bob"),
+        &n(&env, "https://example.com/bob"),
+        &class_id,
+        &600u64,
+    );
+    client.verify(&owner);
+    let before = client.get_identity(&owner);
+    assert_eq!(before.version, 1);
+
+    // enter grace
+    env.ledger().with_mut(|l| l.timestamp = 620);
+    assert!(client.is_in_grace(&owner));
+    assert!(client.is_verified(&owner));
+
+    // renew during grace (issuer/admin hook), same credential id, version increments
+    let new_version = client.renew_credential(&admin, &owner, &900u64);
+    assert_eq!(new_version, 2);
+    let renewed = client.get_identity(&owner);
+    assert_eq!(renewed.credential_id, before.credential_id);
+    assert_eq!(renewed.version, 2);
+    assert_eq!(renewed.expires_at, 900);
+    assert!(client.is_verified(&owner));
+    assert!(!client.is_expired(&owner));
+}
+
+#[test]
+fn test_expiry_warning_event_window() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let class_id = 3u32;
+    client.set_class_config(&admin, &class_id, &30u64, &20u64);
+
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    client.register_with_expiry(
+        &owner,
+        &n(&env, "Carol"),
+        &n(&env, "https://example.com/carol"),
+        &class_id,
+        &1_100u64,
+    );
+    client.verify(&owner);
+
+    // before warning lead time
+    env.ledger().with_mut(|l| l.timestamp = 1_079);
+    assert!(!client.check_expiry_warning(&owner));
+
+    // inside warning lead time
+    env.ledger().with_mut(|l| l.timestamp = 1_080);
+    assert!(client.check_expiry_warning(&owner));
+}

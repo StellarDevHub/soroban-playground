@@ -36,6 +36,16 @@ pub enum DataKey {
     HasLiked(u64, Address),
     /// Co-creator royalty shares registered for an article.
     ArticleRoyalties(u64),
+    /// Immutable version record (article_id, version).
+    Version(u64, u32),
+    /// Number of versions for an article.
+    VersionCount(u64),
+    /// Reverse lookup: content hash -> (article_id, version).
+    VersionByHash(BytesN<32>),
+    /// Current head content hash for article.
+    HeadHash(u64),
+    /// Moderation decision pinned to an exact version hash.
+    Moderation(BytesN<32>),
 }
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -67,6 +77,12 @@ pub enum Error {
     TooManyCoCreators = 17,
     /// No royalty shares are registered for this article.
     RoyaltiesNotConfigured = 18,
+    /// Requested version was not found.
+    VersionNotFound = 19,
+    /// Version hash was not found.
+    HashNotFound = 20,
+    /// Edit conflicts with current head (fork detected).
+    ForkDetected = 21,
 }
 
 // ── Domain types ────────────────────────────────────────────────────────────
@@ -130,6 +146,44 @@ pub struct CoCreatorShare {
     pub share_bps: u32,
 }
 
+/// Immutable version record for hash-chained content history.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArticleVersion {
+    pub article_id: u64,
+    pub version: u32,
+    pub prev_hash: BytesN<32>,
+    pub content_hash: BytesN<32>,
+    pub author: Address,
+    pub ledger: u32,
+    pub timestamp: u64,
+    pub title: String,
+}
+
+/// Moderation decision pinned to an exact content version hash.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModerationDecision {
+    pub article_id: u64,
+    pub version_hash: BytesN<32>,
+    /// Application-defined action code (e.g. 1=takedown, 2=restore).
+    pub action: u32,
+    pub moderator: Address,
+    pub timestamp: u64,
+    pub note: String,
+}
+
+/// Result of chain verification.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChainVerification {
+    pub article_id: u64,
+    pub valid: bool,
+    pub fork_detected: bool,
+    pub versions: u32,
+    pub head_hash: BytesN<32>,
+}
+
 // ── Contract ────────────────────────────────────────────────────────────────
 
 const LATEST_CAP: u32 = 50;
@@ -143,6 +197,8 @@ const TOPIC_SUB: Symbol = symbol_short!("subscribe");
 const TOPIC_LIKE: Symbol = symbol_short!("like");
 const TOPIC_PAUSE: Symbol = symbol_short!("pause");
 const TOPIC_ROYALTY: Symbol = symbol_short!("royalty");
+const TOPIC_EDIT: Symbol = symbol_short!("edit");
+const TOPIC_MOD: Symbol = symbol_short!("moderate");
 
 #[contract]
 pub struct ContentPublishingContract;
@@ -282,12 +338,13 @@ impl ContentPublishingContract {
             .unwrap_or(0);
         id += 1;
 
+        let now = env.ledger().timestamp();
         let article = Article {
             id,
             author: author.clone(),
-            title,
-            content_hash,
-            timestamp: env.ledger().timestamp(),
+            title: title.clone(),
+            content_hash: content_hash.clone(),
+            timestamp: now,
             premium,
             views: 0,
             likes: 0,
@@ -329,6 +386,31 @@ impl ContentPublishingContract {
         env.storage()
             .instance()
             .set(&DataKey::LatestArticles, &latest);
+
+        // Hash-chained version 1 (immutable history).
+        let prev_hash = BytesN::from_array(&env, &[0u8; 32]);
+        let version = ArticleVersion {
+            article_id: id,
+            version: 1,
+            prev_hash,
+            content_hash: content_hash.clone(),
+            author: author.clone(),
+            ledger: env.ledger().sequence(),
+            timestamp: now,
+            title,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Version(id, 1), &version);
+        env.storage()
+            .persistent()
+            .set(&DataKey::VersionCount(id), &1u32);
+        env.storage()
+            .persistent()
+            .set(&DataKey::VersionByHash(content_hash.clone()), &(id, 1u32));
+        env.storage()
+            .persistent()
+            .set(&DataKey::HeadHash(id), &content_hash);
 
         env.events().publish((TOPIC_PUBLISH, author), id);
         Ok(id)
@@ -401,6 +483,238 @@ impl ContentPublishingContract {
         env.events()
             .publish((TOPIC_LIKE, article.author, id), reader);
         Ok(())
+    }
+
+    // ── Versioned edits / history / moderation (issue #2338) ───────────────
+
+    /// Edit an article by appending a new immutable version.
+    /// The previous version remains retrievable; the new version links prev_hash.
+    pub fn edit_article(
+        env: Env,
+        author: Address,
+        article_id: u64,
+        title: String,
+        new_content_hash: BytesN<32>,
+    ) -> Result<u32, Error> {
+        Self::ensure_running(&env)?;
+        author.require_auth();
+
+        let mut article: Article = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Article(article_id))
+            .ok_or(Error::ArticleNotFound)?;
+        if article.author != author {
+            return Err(Error::Unauthorized);
+        }
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VersionCount(article_id))
+            .unwrap_or(0);
+        let head_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HeadHash(article_id))
+            .unwrap_or_else(|| article.content_hash.clone());
+
+        // Fork detection: if the stored latest version's hash doesn't match head, refuse.
+        if count > 0 {
+            let last: ArticleVersion = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Version(article_id, count))
+                .ok_or(Error::VersionNotFound)?;
+            if last.content_hash != head_hash {
+                return Err(Error::ForkDetected);
+            }
+        }
+
+        let new_version_num = count.saturating_add(1);
+        let now = env.ledger().timestamp();
+        let version = ArticleVersion {
+            article_id,
+            version: new_version_num,
+            prev_hash: head_hash.clone(),
+            content_hash: new_content_hash.clone(),
+            author: author.clone(),
+            ledger: env.ledger().sequence(),
+            timestamp: now,
+            title: title.clone(),
+        };
+
+        // Append immutable version; never overwrite old versions.
+        env.storage()
+            .persistent()
+            .set(&DataKey::Version(article_id, new_version_num), &version);
+        env.storage()
+            .persistent()
+            .set(&DataKey::VersionCount(article_id), &new_version_num);
+        env.storage()
+            .persistent()
+            .set(&DataKey::VersionByHash(new_content_hash.clone()), &(article_id, new_version_num));
+        env.storage()
+            .persistent()
+            .set(&DataKey::HeadHash(article_id), &new_content_hash);
+
+        // Update article pointer to latest content (history remains intact).
+        article.title = title;
+        article.content_hash = new_content_hash;
+        article.timestamp = now;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Article(article_id), &article);
+
+        env.events().publish((TOPIC_EDIT, author, article_id), new_version_num);
+        Ok(new_version_num)
+    }
+
+    pub fn get_version(env: Env, article_id: u64, version: u32) -> Option<ArticleVersion> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Version(article_id, version))
+    }
+
+    pub fn get_version_count(env: Env, article_id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::VersionCount(article_id))
+            .unwrap_or(0)
+    }
+
+    pub fn get_version_by_hash(env: Env, content_hash: BytesN<32>) -> Option<ArticleVersion> {
+        let loc: Option<(u64, u32)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VersionByHash(content_hash));
+        loc.and_then(|(article_id, version)| {
+            env.storage()
+                .persistent()
+                .get(&DataKey::Version(article_id, version))
+        })
+    }
+
+    /// Verify the full hash chain for an article.
+    /// Returns the chain and fork/validity status.
+    pub fn verify_chain(env: Env, article_id: u64) -> Result<ChainVerification, Error> {
+        if !env.storage().persistent().has(&DataKey::Article(article_id)) {
+            return Err(Error::ArticleNotFound);
+        }
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VersionCount(article_id))
+            .unwrap_or(0);
+        let head_hash: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HeadHash(article_id))
+            .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]));
+
+        let mut valid = true;
+        let mut fork_detected = false;
+        let mut prev_expected = BytesN::from_array(&env, &[0u8; 32]);
+
+        for v in 1..=count {
+            let Some(ver): Option<ArticleVersion> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Version(article_id, v))
+            else {
+                valid = false;
+                break;
+            };
+            if ver.prev_hash != prev_expected {
+                valid = false;
+                fork_detected = true;
+            }
+            // hash mapping must point back to this version
+            let mapped: Option<(u64, u32)> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::VersionByHash(ver.content_hash.clone()));
+            if mapped != Some((article_id, v)) {
+                valid = false;
+                fork_detected = true;
+            }
+            prev_expected = ver.content_hash.clone();
+        }
+
+        if count > 0 && prev_expected != head_hash {
+            valid = false;
+            fork_detected = true;
+        }
+
+        Ok(ChainVerification {
+            article_id,
+            valid,
+            fork_detected,
+            versions: count,
+            head_hash,
+        })
+    }
+
+    /// Return the full version chain in order.
+    pub fn get_history(env: Env, article_id: u64) -> Result<Vec<ArticleVersion>, Error> {
+        if !env.storage().persistent().has(&DataKey::Article(article_id)) {
+            return Err(Error::ArticleNotFound);
+        }
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VersionCount(article_id))
+            .unwrap_or(0);
+        let mut out = Vec::new(&env);
+        for v in 1..=count {
+            if let Some(ver) = env
+                .storage()
+                .persistent()
+                .get::<_, ArticleVersion>(&DataKey::Version(article_id, v))
+            {
+                out.push_back(ver);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record a moderation decision pinned to an exact content version hash.
+    pub fn moderate_version(
+        env: Env,
+        moderator: Address,
+        article_id: u64,
+        version_hash: BytesN<32>,
+        action: u32,
+        note: String,
+    ) -> Result<(), Error> {
+        Self::ensure_running(&env)?;
+        moderator.require_auth();
+        let _article = Self::get_article(env.clone(), article_id).ok_or(Error::ArticleNotFound)?;
+
+        // ensure hash belongs to this article
+        let ver = Self::get_version_by_hash(env.clone(), version_hash.clone())
+            .ok_or(Error::HashNotFound)?;
+        if ver.article_id != article_id {
+            return Err(Error::HashNotFound);
+        }
+
+        let decision = ModerationDecision {
+            article_id,
+            version_hash: version_hash.clone(),
+            action,
+            moderator: moderator.clone(),
+            timestamp: env.ledger().timestamp(),
+            note,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Moderation(version_hash.clone()), &decision);
+        env.events().publish((TOPIC_MOD, moderator, article_id), (version_hash, action));
+        Ok(())
+    }
+
+    pub fn get_moderation(env: Env, version_hash: BytesN<32>) -> Option<ModerationDecision> {
+        env.storage().persistent().get(&DataKey::Moderation(version_hash))
     }
 
     // ── Tip jar ─────────────────────────────────────────────────────────────

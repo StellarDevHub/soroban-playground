@@ -3,7 +3,7 @@
 
 use soroban_sdk::{Address, Env, String, Vec};
 
-use crate::types::{DataKey, Error, InstanceKey};
+use crate::types::{DataKey, Error, InstanceKey, PauseGroup, PauseRecord};
 
 // ── Init / admin set ──────────────────────────────────────────────────────────
 
@@ -58,7 +58,20 @@ pub fn is_guardian(env: &Env, addr: &Address) -> bool {
     get_guardians(env).contains(addr)
 }
 
-// ── Pause state ───────────────────────────────────────────────────────────────
+pub fn set_guardian_threshold(env: &Env, threshold: u32) {
+    env.storage()
+        .instance()
+        .set(&InstanceKey::GuardianThreshold, &threshold);
+}
+
+pub fn get_guardian_threshold(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&InstanceKey::GuardianThreshold)
+        .unwrap_or(2)
+}
+
+// ── Pause state (global, backward-compatible) ─────────────────────────────────
 
 pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&InstanceKey::Paused, &paused);
@@ -136,4 +149,36 @@ pub fn get_balance(env: &Env, user: &Address) -> i128 {
         .persistent()
         .get(&DataKey::Balance(user.clone()))
         .unwrap_or(0)
+}
+
+// ── Per-group pause records ───────────────────────────────────────────────────
+
+fn group_key(group: PauseGroup) -> DataKey {
+    DataKey::GroupPause(group as u32)
+}
+
+pub fn set_group_pause(env: &Env, group: PauseGroup, record: &PauseRecord) {
+    env.storage().instance().set(&group_key(group), record);
+}
+
+pub fn get_group_pause(env: &Env, group: PauseGroup) -> Option<PauseRecord> {
+    env.storage().instance().get(&group_key(group))
+}
+
+pub fn clear_group_pause(env: &Env, group: PauseGroup) {
+    env.storage().instance().remove(&group_key(group));
+}
+
+/// Returns true when the group is paused and the pause has not auto-expired.
+pub fn is_group_paused(env: &Env, group: PauseGroup) -> bool {
+    let Some(record) = get_group_pause(env, group) else {
+        return false;
+    };
+    if !record.paused {
+        return false;
+    }
+    if record.expires_at == 0 {
+        return true;
+    }
+    env.ledger().timestamp() < record.expires_at
 }

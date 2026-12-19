@@ -7,12 +7,16 @@
 //!
 //! ## Roles
 //! - **Guardian** — can pause immediately when an exploit is detected and can
-//!   cancel a pending unpause.
+//!   cancel a pending unpause. Unilateral guardian pauses auto-expire quickly.
 //! - **Admin** — a configurable multi-signature set (threshold >= 2). Admins
 //!   control role management, the unpause schedule, and the final unpause.
 //!
 //! ## Safety rails
-//! - Every unpause goes through a mandatory 24-hour timelock.
+//! - Per-function-group pause flags (deposits, borrows, liquidations, transfers).
+//! - Views and user exits (emergency withdrawals) are never pausable.
+//! - Unilateral guardian pauses auto-expire after a short window.
+//! - Guardian quorum is required for pauses beyond the short auto-expiry window.
+//! - Every global unpause goes through a mandatory 24-hour timelock.
 //! - Users may recover their own base collateral after the contract has been
 //!   continuously paused for more than 14 days.
 #![cfg_attr(not(test), no_std)]
@@ -24,18 +28,23 @@ mod types;
 use soroban_sdk::{contract, contractimpl, symbol_short, token, Address, Env, String, Symbol, Vec};
 
 use crate::storage::{
-    clear_pause_reason, clear_pause_timestamp, clear_unpause_eta, get_admin_threshold, get_admins,
-    get_balance, get_guardians, get_pause_reason, get_pause_timestamp, get_token, get_unpause_eta,
-    is_admin, is_guardian, is_initialized, is_paused, set_admin_threshold, set_admins, set_balance,
-    set_guardians, set_pause_reason, set_pause_timestamp, set_paused, set_token, set_unpause_eta,
+    clear_group_pause, clear_pause_reason, clear_pause_timestamp, clear_unpause_eta, get_admin_threshold,
+    get_admins, get_balance, get_guardian_threshold, get_guardians, get_group_pause, get_pause_reason,
+    get_pause_timestamp, get_token, get_unpause_eta, is_admin, is_group_paused as storage_group_paused,
+    is_guardian, is_initialized, is_paused, set_admin_threshold, set_admins, set_balance,
+    set_group_pause, set_guardian_threshold, set_guardians, set_pause_reason, set_pause_timestamp,
+    set_paused, set_token, set_unpause_eta,
 };
-use crate::types::Error;
+use crate::types::{Error, PauseGroup, PauseRecord};
 
 /// Mandatory delay between scheduling and executing an unpause.
 pub const UNPAUSE_TIMELOCK_SECS: u64 = 86_400;
 
 /// Continuous-pause duration after which users may recover base collateral.
 pub const EMERGENCY_WITHDRAW_DELAY_SECS: u64 = 14 * 86_400;
+
+/// Maximum duration for a unilateral guardian pause (short auto-expiry window).
+pub const SHORT_PAUSE_WINDOW_SECS: u64 = 3_600;
 
 #[contract]
 pub struct EmergencyPause;
@@ -62,6 +71,7 @@ impl EmergencyPause {
         set_admins(&env, &admins);
         set_admin_threshold(&env, threshold);
         set_guardians(&env, &Vec::new(&env));
+        set_guardian_threshold(&env, 2);
         set_paused(&env, false);
         clear_pause_reason(&env);
         clear_pause_timestamp(&env);
@@ -117,6 +127,27 @@ impl EmergencyPause {
         Ok(())
     }
 
+    /// Set guardian quorum threshold for extended pauses. Admin quorum required.
+    pub fn set_guardian_threshold(
+        env: Env,
+        signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        Self::assert_admin_quorum(&env, &signers)?;
+        if new_threshold < 2 {
+            return Err(Error::InvalidThreshold);
+        }
+        let guardian_count = get_guardians(&env).len();
+        if new_threshold > guardian_count {
+            return Err(Error::InvalidThreshold);
+        }
+        set_guardian_threshold(&env, new_threshold);
+        env.events()
+            .publish((Symbol::new(&env, "gthresh"),), new_threshold);
+        Ok(())
+    }
+
     /// Check if an address is an active guardian.
     pub fn is_guardian(env: Env, addr: Address) -> bool {
         is_guardian(&env, &addr)
@@ -130,6 +161,10 @@ impl EmergencyPause {
     /// Get the current guardian count.
     pub fn guardian_count(env: Env) -> u32 {
         get_guardians(&env).len()
+    }
+
+    pub fn get_guardian_threshold(env: Env) -> u32 {
+        get_guardian_threshold(&env)
     }
 
     // ── Admin management (multi-sig admin only) ───────────────────────────────
@@ -262,15 +297,122 @@ impl EmergencyPause {
 
     // ── Pause / unpause lifecycle ─────────────────────────────────────────────
 
-    /// Immediately pause the contract. Callable by an active guardian or admin.
-    /// Re-pausing refreshes `paused_at` and cancels any pending unpause.
+    /// Immediately pause all function groups. Callable by an active guardian or admin.
+    ///
+    /// Unilateral pauses auto-expire after `SHORT_PAUSE_WINDOW_SECS`.
     pub fn pause(env: Env, caller: Address) -> Result<(), Error> {
-        Self::pause_internal(&env, caller, None)
+        Self::pause_internal(&env, caller, None, 0)
     }
 
-    /// Immediately pause the contract and record a public reason.
+    /// Immediately pause all groups and record a public reason.
     pub fn pause_with_reason(env: Env, caller: Address, reason: String) -> Result<(), Error> {
-        Self::pause_internal(&env, caller, Some(reason))
+        Self::pause_internal(&env, caller, Some(reason), 0)
+    }
+
+    /// Pause a single function group unilaterally (guardian/admin).
+    /// Unilateral pauses auto-expire after `SHORT_PAUSE_WINDOW_SECS`.
+    pub fn pause_group(
+        env: Env,
+        caller: Address,
+        group: PauseGroup,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        caller.require_auth();
+        if !is_guardian(&env, &caller) && !is_admin(&env, &caller) {
+            return Err(Error::Unauthorized);
+        }
+
+        let now = env.ledger().timestamp();
+        let expires_at = now
+            .checked_add(SHORT_PAUSE_WINDOW_SECS)
+            .ok_or(Error::Overflow)?;
+        let record = PauseRecord {
+            paused: true,
+            expires_at,
+            reason_code,
+            paused_by: caller.clone(),
+            paused_at: now,
+        };
+        set_group_pause(&env, group, &record);
+        Self::sync_global_pause(&env);
+
+        env.events().publish(
+            (Symbol::new(&env, "grp_pause"), group as u32),
+            (caller, reason_code, expires_at),
+        );
+        Ok(())
+    }
+
+    /// Pause a single function group with guardian quorum.
+    ///
+    /// `duration_secs == 0` means indefinite (no auto-expiry). Any duration
+    /// greater than the short auto-expiry window requires guardian quorum.
+    pub fn pause_group_extended(
+        env: Env,
+        signers: Vec<Address>,
+        group: PauseGroup,
+        reason_code: u32,
+        duration_secs: u64,
+    ) -> Result<u64, Error> {
+        Self::assert_initialized(&env)?;
+        Self::assert_guardian_quorum(&env, &signers)?;
+
+        let now = env.ledger().timestamp();
+        let expires_at = if duration_secs == 0 {
+            0
+        } else {
+            now.checked_add(duration_secs).ok_or(Error::Overflow)?
+        };
+
+        let paused_by = signers.get(0).ok_or(Error::InsufficientSignatures)?;
+        let record = PauseRecord {
+            paused: true,
+            expires_at,
+            reason_code,
+            paused_by: paused_by.clone(),
+            paused_at: now,
+        };
+        set_group_pause(&env, group, &record);
+        Self::sync_global_pause(&env);
+
+        env.events().publish(
+            (Symbol::new(&env, "grp_pause"), group as u32),
+            (paused_by, reason_code, expires_at),
+        );
+        Ok(expires_at)
+    }
+
+    /// Unpause a single function group. Requires admin quorum.
+    pub fn unpause_group(
+        env: Env,
+        signers: Vec<Address>,
+        group: PauseGroup,
+        reason_code: u32,
+    ) -> Result<(), Error> {
+        Self::assert_initialized(&env)?;
+        Self::assert_admin_quorum(&env, &signers)?;
+
+        clear_group_pause(&env, group);
+        Self::sync_global_pause(&env);
+
+        let by = signers.get(0).ok_or(Error::InsufficientSignatures)?;
+        env.events().publish(
+            (Symbol::new(&env, "grp_unpause"), group as u32),
+            (by, reason_code),
+        );
+        Ok(())
+    }
+
+    /// Returns whether a specific function group is currently paused.
+    /// Auto-expired unilateral pauses are treated as not paused.
+    pub fn is_group_paused(env: Env, group: PauseGroup) -> bool {
+        storage_group_paused(&env, group)
+    }
+
+    /// Returns the pause record for a group, if any.
+    pub fn get_group_pause(env: Env, group: PauseGroup) -> Option<PauseRecord> {
+        get_group_pause(&env, group)
     }
 
     /// Schedule an unpause after the mandatory 24-hour timelock.
@@ -279,7 +421,7 @@ impl EmergencyPause {
         Self::assert_initialized(&env)?;
         Self::assert_admin_quorum(&env, &signers)?;
 
-        if !is_paused(&env) {
+        if !Self::is_globally_paused(&env) {
             return Err(Error::AlreadyInState);
         }
 
@@ -323,7 +465,7 @@ impl EmergencyPause {
         Self::assert_initialized(&env)?;
         Self::assert_admin_quorum(&env, &signers)?;
 
-        if !is_paused(&env) {
+        if !Self::is_globally_paused(&env) {
             return Err(Error::AlreadyInState);
         }
 
@@ -333,6 +475,11 @@ impl EmergencyPause {
             return Err(Error::TimeLockNotExpired);
         }
 
+        // Clear all group pauses and global pause.
+        clear_group_pause(&env, PauseGroup::Deposits);
+        clear_group_pause(&env, PauseGroup::Borrows);
+        clear_group_pause(&env, PauseGroup::Liquidations);
+        clear_group_pause(&env, PauseGroup::Transfers);
         set_paused(&env, false);
         clear_pause_timestamp(&env);
         clear_pause_reason(&env);
@@ -359,9 +506,13 @@ impl EmergencyPause {
 
     /// Record base collateral for `user`. If a token has been configured, the
     /// collateral is pulled into this contract first.
+    ///
+    /// Deposits are blocked when the Deposits group is paused. Views and user
+    /// exits remain available.
     pub fn deposit(env: Env, user: Address, amount: i128) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
         user.require_auth();
+        Self::require_group_not_paused(&env, PauseGroup::Deposits)?;
 
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -389,13 +540,15 @@ impl EmergencyPause {
     /// Withdraw the caller's own base collateral after more than 14 days of
     /// continuous pause.
     ///
+    /// User exits are NEVER pausable by group flags.
+    ///
     /// Checks-effects-interactions: the balance is zeroed before the external
     /// token transfer, preventing reentrancy / double-withdrawal.
     pub fn emergency_withdraw(env: Env, user: Address) -> Result<i128, Error> {
         Self::assert_initialized(&env)?;
         user.require_auth();
 
-        if !is_paused(&env) {
+        if !Self::is_globally_paused(&env) {
             return Err(Error::AlreadyInState);
         }
 
@@ -430,21 +583,21 @@ impl EmergencyPause {
         Ok(amount)
     }
 
-    /// Returns a user's tracked base collateral balance.
+    /// Returns a user's tracked base collateral balance. View — never pausable.
     pub fn balance(env: Env, user: Address) -> i128 {
         get_balance(&env, &user)
     }
 
-    /// Returns the configured collateral token, if any.
+    /// Returns the configured collateral token, if any. View — never pausable.
     pub fn get_token(env: Env) -> Option<Address> {
         get_token(&env)
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
-    /// Returns `true` if the contract is currently paused.
+    /// Returns `true` if the contract is currently paused (any active group pause).
     pub fn paused(env: Env) -> bool {
-        is_paused(&env)
+        Self::is_globally_paused(&env)
     }
 
     /// Returns the reason the contract was paused, if one was recorded.
@@ -467,7 +620,7 @@ impl EmergencyPause {
     /// Example guarded action — blocked when paused.
     pub fn do_action(env: Env, caller: Address) -> Result<(), Error> {
         caller.require_auth();
-        if is_paused(&env) {
+        if Self::is_globally_paused(&env) {
             return Err(Error::ContractPaused);
         }
         env.events().publish((symbol_short!("action"),), caller);
@@ -476,7 +629,12 @@ impl EmergencyPause {
 
     // ── Internals ─────────────────────────────────────────────────────────────
 
-    fn pause_internal(env: &Env, caller: Address, reason: Option<String>) -> Result<(), Error> {
+    fn pause_internal(
+        env: &Env,
+        caller: Address,
+        reason: Option<String>,
+        reason_code: u32,
+    ) -> Result<(), Error> {
         Self::assert_initialized(env)?;
         caller.require_auth();
 
@@ -485,6 +643,23 @@ impl EmergencyPause {
         }
 
         let now = env.ledger().timestamp();
+        let expires_at = now
+            .checked_add(SHORT_PAUSE_WINDOW_SECS)
+            .ok_or(Error::Overflow)?;
+
+        // Unilateral pause auto-expires quickly. Applies to all groups.
+        let record = PauseRecord {
+            paused: true,
+            expires_at,
+            reason_code,
+            paused_by: caller.clone(),
+            paused_at: now,
+        };
+        set_group_pause(env, PauseGroup::Deposits, &record);
+        set_group_pause(env, PauseGroup::Borrows, &record);
+        set_group_pause(env, PauseGroup::Liquidations, &record);
+        set_group_pause(env, PauseGroup::Transfers, &record);
+
         set_paused(env, true);
         set_pause_timestamp(env, now);
         clear_unpause_eta(env);
@@ -494,9 +669,82 @@ impl EmergencyPause {
             None => clear_pause_reason(env),
         }
 
-        env.events()
-            .publish((symbol_short!("paused"),), (caller, now));
+        env.events().publish(
+            (symbol_short!("paused"),),
+            (caller, now, expires_at, reason_code),
+        );
 
+        Ok(())
+    }
+
+    fn is_globally_paused(env: &Env) -> bool {
+        // A contract is considered paused if any group pause is active OR
+        // the legacy global flag is set with an active (non-expired) group.
+        let any_group = storage_group_paused(env, PauseGroup::Deposits)
+            || storage_group_paused(env, PauseGroup::Borrows)
+            || storage_group_paused(env, PauseGroup::Liquidations)
+            || storage_group_paused(env, PauseGroup::Transfers);
+        if any_group {
+            return true;
+        }
+        // Fallback for legacy state: global flag set but no group records.
+        // Treat as paused only if no group records exist at all.
+        if is_paused(env) {
+            let has_any_record = get_group_pause(env, PauseGroup::Deposits).is_some()
+                || get_group_pause(env, PauseGroup::Borrows).is_some()
+                || get_group_pause(env, PauseGroup::Liquidations).is_some()
+                || get_group_pause(env, PauseGroup::Transfers).is_some();
+            return !has_any_record;
+        }
+        false
+    }
+
+    fn sync_global_pause(env: &Env) {
+        let any = Self::is_globally_paused(env);
+        set_paused(env, any);
+        if any {
+            if get_pause_timestamp(env).is_none() {
+                set_pause_timestamp(env, env.ledger().timestamp());
+            }
+        } else {
+            clear_pause_timestamp(env);
+            clear_pause_reason(env);
+        }
+    }
+
+    fn require_group_not_paused(env: &Env, group: PauseGroup) -> Result<(), Error> {
+        if storage_group_paused(env, group) {
+            return Err(Error::GroupPaused);
+        }
+        Ok(())
+    }
+
+    fn assert_guardian_quorum(env: &Env, signers: &Vec<Address>) -> Result<(), Error> {
+        let threshold = get_guardian_threshold(env);
+        if threshold < 2 {
+            return Err(Error::InvalidThreshold);
+        }
+        if signers.len() < threshold {
+            return Err(Error::InsufficientSignatures);
+        }
+
+        let guardians = get_guardians(env);
+        let mut seen = Vec::new(env);
+
+        for signer in signers.iter() {
+            if !guardians.contains(&signer) {
+                return Err(Error::Unauthorized);
+            }
+            if seen.contains(&signer) {
+                return Err(Error::DuplicateSigner);
+            }
+            signer.require_auth();
+            seen.push_back(signer);
+        }
+
+        if seen.len() < threshold {
+            return Err(Error::InsufficientSignatures);
+        }
         Ok(())
     }
 

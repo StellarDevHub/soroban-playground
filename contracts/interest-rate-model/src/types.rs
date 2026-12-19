@@ -1,7 +1,7 @@
 // Copyright (c) 2026 StellarDevTools
 // SPDX-License-Identifier: MIT
 
-use soroban_sdk::{contracterror, contracttype};
+use soroban_sdk::{contracterror, contracttype, Address};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -19,6 +19,10 @@ pub enum Error {
     InvalidTierThreshold = 10,
     Overflow = 11,
     DivisionByZero = 12,
+    ParamOutOfBounds = 13,
+    DeltaTooLarge = 14,
+    NoPendingConfig = 15,
+    TimelockNotExpired = 16,
 }
 
 /// Interpolation method for interest rate curves.
@@ -41,7 +45,7 @@ pub struct PoolUtilization {
 
 /// Interest rate configuration parameters.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterestRateConfig {
     /// Base interest rate in basis points (e.g., 500 = 5.00%)
     pub base_rate_bps: u32,
@@ -51,6 +55,15 @@ pub struct InterestRateConfig {
     pub max_rate_bps: u32,
     /// Curve type for rate calculation
     pub curve_type: CurveType,
+}
+
+/// Pending config change awaiting timelock expiry.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingConfig {
+    pub config: InterestRateConfig,
+    pub activate_at: u64,
+    pub proposed_by: Address,
 }
 
 /// A single interest rate tier for tiered rate models.
@@ -98,4 +111,5 @@ pub enum DataKey {
     LastUpdate,
     HistoryIndex,
     HistorySnapshot(u32), // (snapshot_id)
+    PendingConfig,
 }
