@@ -17,6 +17,10 @@ import {
   compileBatch,
   getCompileSnapshot,
 } from '../../services/compileService.js';
+import {
+  estimateCompilationComplexity,
+  classifyCompilationAdmission,
+} from '../../services/compileSandbox.js';
 import config from '../../config/index.js';
 
 const router = express.Router();
@@ -193,7 +197,7 @@ router.post(
   }),
   validateRequest({ body: compileBody }, { format: 'httpError' }),
   asyncHandler(async (req, res, next) => {
-    const { code, source, contractName } = req.body || {};
+    const { code, source, contractName, dependencies } = req.body || {};
     const codeToCompile = source || code;
 
     const codeValidation = validateSourceCode(codeToCompile);
@@ -204,11 +208,19 @@ router.post(
     }
 
     const jobId = `wasm-job-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    // Admission scoring (#2352): route estimated-expensive submissions to
+    // the batch pool so they can't occupy an interactive worker slot for
+    // the full duration of a large build.
+    const admissionClass = classifyCompilationAdmission(
+      estimateCompilationComplexity({ source: codeToCompile, dependencies })
+    );
 
     try {
       const { queues } = await import('../../services/queueService.js');
-      if (queues && queues.compilation) {
-        await queues.compilation.add(
+      const targetQueue =
+        admissionClass === 'batch' ? queues?.compilationBatch : queues?.compilation;
+      if (targetQueue) {
+        await targetQueue.add(
           'compile-wasm',
           {
             source: codeToCompile,
@@ -248,8 +260,12 @@ router.get(
 
     try {
       const { queues } = await import('../../services/queueService.js');
-      if (queues && queues.compilation) {
-        const job = await queues.compilation.getJob(jobId);
+      // A batch-admitted job (#2352) lives in `compilationBatch`, not
+      // `compilation` — check both so job status lookup doesn't regress.
+      for (const queueName of ['compilation', 'compilationBatch']) {
+        const queue = queues?.[queueName];
+        if (!queue) continue;
+        const job = await queue.getJob(jobId);
         if (job) {
           const state = await job.getState();
           return res.json({

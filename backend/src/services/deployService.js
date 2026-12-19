@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { EventEmitter } from 'events';
+import redisService from './redisService.js';
 import {
   normalizeBatchContract,
   topoSortContracts,
@@ -31,6 +33,125 @@ const DEFAULT_LOG_FILE =
   process.env.DEPLOY_LOG_FILE || path.join(process.cwd(), 'logs', 'deploy.log');
 
 const deployProgressBus = new EventEmitter();
+
+// --- Deploy sequence-number nonce manager (#2353) ---
+//
+// Two concurrent deploy jobs for the SAME source account (this backend's
+// deployment Worker runs with concurrency > 1) can each independently end up
+// racing the CLI's own account-sequence read/submit, so one submission lands
+// with the sequence the other already consumed and fails with a (retriable)
+// sequence-mismatch error instead of a real deployment problem. Serializing
+// submissions per account removes the race rather than papering over its
+// failure.
+//
+// Two layers:
+//  - An in-process promise chain per account, so concurrent calls within
+//    one worker process (bounded by DEPLOY_WORKER_CONCURRENCY) never
+//    overlap for the same account, with no Redis round trip needed.
+//  - A Redis lock (reusing the existing setNX primitive other distributed
+//    coordination in this backend already relies on) so multiple backend
+//    *processes* also serialize per account. The lock's TTL is what plays
+//    the role "persist in-flight assignments" would for a sequence counter
+//    this service doesn't itself allocate (the CLI reads the account's live
+//    sequence fresh on every invocation): if a process crashes mid-deploy,
+//    the lock simply expires rather than leaving a stale sequence to reuse.
+const DEPLOY_NONCE_LOCK_TTL_SECONDS = Number.parseInt(
+  process.env.DEPLOY_NONCE_LOCK_TTL_SECONDS || '120',
+  10
+);
+const DEPLOY_NONCE_LOCK_POLL_MS = Number.parseInt(
+  process.env.DEPLOY_NONCE_LOCK_POLL_MS || '250',
+  10
+);
+const DEPLOY_NONCE_LOCK_MAX_WAIT_MS = Number.parseInt(
+  process.env.DEPLOY_NONCE_LOCK_MAX_WAIT_MS || '60000',
+  10
+);
+const SEQUENCE_MISMATCH_MAX_RETRIES = Number.parseInt(
+  process.env.DEPLOY_SEQUENCE_MISMATCH_MAX_RETRIES || '2',
+  10
+);
+
+const localAccountChains = new Map();
+
+function runExclusivePerAccount(sourceAccount, fn) {
+  const previous = localAccountChains.get(sourceAccount) || Promise.resolve();
+  const run = previous.catch(() => {}).then(fn);
+  // Store a tail that always settles, so one failed deploy never leaves the
+  // chain permanently rejected for the next caller on this account.
+  localAccountChains.set(
+    sourceAccount,
+    run.catch(() => {})
+  );
+  return run;
+}
+
+function deployNonceLockKey(sourceAccount) {
+  return `deploy_nonce_lock:${sourceAccount}`;
+}
+
+async function acquireDeployNonceLock(sourceAccount, token) {
+  const startedWaitingAt = Date.now();
+  for (;;) {
+    const result = await redisService.setNX(
+      deployNonceLockKey(sourceAccount),
+      token,
+      DEPLOY_NONCE_LOCK_TTL_SECONDS
+    );
+    if (result === 'OK') return;
+    if (Date.now() - startedWaitingAt > DEPLOY_NONCE_LOCK_MAX_WAIT_MS) {
+      throw new Error(
+        `Timed out waiting for the deploy nonce lock on account ${sourceAccount}`
+      );
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, DEPLOY_NONCE_LOCK_POLL_MS)
+    );
+  }
+}
+
+async function releaseDeployNonceLock(sourceAccount, token) {
+  try {
+    const current = await redisService.get(deployNonceLockKey(sourceAccount));
+    // Only release the lock if it's still ours; a stale read after our own
+    // TTL already expired and someone else acquired it must not delete
+    // their lock.
+    if (current === token) {
+      await redisService.delete(deployNonceLockKey(sourceAccount));
+    }
+  } catch {
+    // Best effort: the TTL still bounds how long a leaked lock can block.
+  }
+}
+
+/**
+ * Runs `fn` with exclusive access to `sourceAccount`'s deploy submission
+ * path, both within this process (no Redis round trip needed) and across
+ * processes (via a short-lived Redis lock). Accounts with no sourceAccount
+ * (should not happen in practice, but the batch path accepts partially
+ * normalized contracts) run unserialized rather than sharing one global
+ * lock key.
+ */
+export async function withDeployNonceLock(sourceAccount, fn) {
+  if (!sourceAccount) return fn();
+
+  return runExclusivePerAccount(sourceAccount, async () => {
+    const token = crypto.randomBytes(8).toString('hex');
+    await acquireDeployNonceLock(sourceAccount, token);
+    try {
+      return await fn();
+    } finally {
+      await releaseDeployNonceLock(sourceAccount, token);
+    }
+  });
+}
+
+const SEQUENCE_MISMATCH_PATTERN = /\b(tx_bad_seq|bad_seq|sequence number)\b/i;
+
+export function isSequenceMismatchError(error) {
+  const text = `${error?.stderr || ''} ${error?.message || ''}`;
+  return SEQUENCE_MISMATCH_PATTERN.test(text);
+}
 
 function ensureDir(filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -227,7 +348,13 @@ function spawnCliDeployAttempt(
   });
 }
 
-export async function deployContract(contract, { signal, onProgress } = {}) {
+export async function deployContract(contract, options = {}) {
+  return withDeployNonceLock(contract.sourceAccount, () =>
+    deployContractExclusive(contract, options)
+  );
+}
+
+async function deployContractExclusive(contract, { signal, onProgress } = {}) {
   const startTime = Date.now();
   const span = createSpan('soroban.deploy', {
     'deploy.contract_name': contract.contractName,
@@ -347,8 +474,10 @@ export async function deployContract(contract, { signal, onProgress } = {}) {
       ? (feeBumpConfig.maxBumps ?? DEFAULT_MAX_BUMPS)
       : 0;
     const bumpHistory = [];
+    let bumpAttempt = 0;
+    let sequenceMismatchRetries = 0;
 
-    for (let bumpAttempt = 0; bumpAttempt <= maxBumps; bumpAttempt += 1) {
+    for (;;) {
       try {
         const result = await spawnCliDeployAttempt(contract, {
           fee: currentFee,
@@ -392,10 +521,34 @@ export async function deployContract(contract, { signal, onProgress } = {}) {
             : {}),
         };
       } catch (error) {
+        // A sequence-mismatch error means another submission for this
+        // account landed first (should be rare now that deployContract
+        // serializes per account, but the CLI itself can still race a
+        // submission made outside this service, or simply report a stale
+        // read). Retrying re-invokes the CLI, which reads the account's
+        // live sequence fresh each run — that fresh read *is* the resync;
+        // there is no separate "re-sign with corrected sequence" step for
+        // us to perform since the CLI owns signing for this path.
+        if (
+          isSequenceMismatchError(error) &&
+          sequenceMismatchRetries < SEQUENCE_MISMATCH_MAX_RETRIES
+        ) {
+          sequenceMismatchRetries += 1;
+          addSpanEvent(span, 'deploy.sequence_mismatch_retry', {
+            attempt: sequenceMismatchRetries,
+          });
+          onProgress?.(
+            'retrying',
+            `Sequence mismatch for ${contract.contractName}; resyncing and retrying (attempt ${sequenceMismatchRetries}/${SEQUENCE_MISMATCH_MAX_RETRIES})`
+          );
+          continue;
+        }
+
         const isStallTimeout = error.code === 'DEPLOY_TIMEOUT';
         if (!feeBumpEnabled || !isStallTimeout || bumpAttempt >= maxBumps) {
           throw error;
         }
+        bumpAttempt += 1;
 
         const latestDynamic = await getDynamicBaseFee({
           network: contract.network,
@@ -413,7 +566,7 @@ export async function deployContract(contract, { signal, onProgress } = {}) {
         });
 
         const bumpRecord = {
-          attempt: bumpAttempt + 1,
+          attempt: bumpAttempt,
           previousFee,
           newFee: currentFee,
           dynamicP90Fee: latestDynamic.fee,
