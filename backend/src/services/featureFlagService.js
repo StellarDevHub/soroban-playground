@@ -8,7 +8,12 @@ import { getDatabase } from '../database/connection.js';
 
 const FLAGS_CACHE_KEY = 'feature_flags:all';
 const FLAG_TTL_S = 60;
+const FLAG_TTL_JITTER_S = 15; // ±15 s jitter to spread cache expiry across nodes
 const INVALIDATE_CHANNEL = 'feature_flags:invalidate';
+
+// Monotonic generation counter — incremented on every successful cache fill.
+// Allows callers to detect whether a snapshot is stale relative to the latest.
+let _generation = 0;
 
 /**
  * MurmurHash3 (x86, 32-bit) implementation.
@@ -84,6 +89,10 @@ class FeatureFlagService {
     // redisService.client; this subClient is exclusively for .subscribe().
     this.subClient = null;
     this.inflightLoad = null;
+    // Last successfully loaded snapshot — served during store outages.
+    this._lastSnapshot = null;
+    this._lastSnapshotGeneration = -1;
+    this._lastSnapshotAt = null;
   }
 
   async initialize() {
@@ -126,24 +135,57 @@ class FeatureFlagService {
     const cached = await redisService.get(FLAGS_CACHE_KEY);
     if (cached) {
       try {
-        return JSON.parse(cached);
+        const parsed = JSON.parse(cached);
+        if (parsed && parsed.flags) {
+          // Update in-memory snapshot for outage fallback.
+          this._updateSnapshot(parsed);
+          return parsed;
+        }
       } catch {
         // corrupted cache — fall through to reload
       }
     }
 
+    // Single-flight: prevent cache stampede when multiple concurrent requests
+    // arrive during cache miss. Only one fetch goes to the database; others
+    // await the same promise.
     this.inflightLoad = this._fetchAndCache().finally(() => {
       this.inflightLoad = null;
     });
-    return this.inflightLoad;
+    return this.inflightLoad.catch((err) => {
+      // Store outage: serve last known snapshot with staleness metadata.
+      if (this._lastSnapshot) {
+        return {
+          ...this._lastSnapshot,
+          _stale: true,
+          _staleGeneration: this._lastSnapshotGeneration,
+          _staleAt: this._lastSnapshotAt,
+        };
+      }
+      throw err;
+    });
+  }
+
+  _updateSnapshot(data) {
+    _generation += 1;
+    this._lastSnapshot = data;
+    this._lastSnapshotGeneration = _generation;
+    this._lastSnapshotAt = Date.now();
   }
 
   async _fetchAndCache() {
     const db = getDatabase();
     const flags = await db.all('SELECT * FROM feature_flags');
     const cohorts = await db.all('SELECT * FROM flag_cohorts');
-    const data = { flags, cohorts };
-    await redisService.set(FLAGS_CACHE_KEY, JSON.stringify(data), FLAG_TTL_S);
+    // Stamp snapshot with monotonic generation for cache convergence tracking.
+    _generation += 1;
+    const data = { flags, cohorts, generation: _generation };
+    // Apply jitter to TTL so cluster nodes don't expire caches simultaneously,
+    // preventing stampedes when TTLs would otherwise align.
+    const jitter = Math.floor(Math.random() * FLAG_TTL_JITTER_S * 2) - FLAG_TTL_JITTER_S;
+    const ttl = Math.max(10, FLAG_TTL_S + jitter);
+    await redisService.set(FLAGS_CACHE_KEY, JSON.stringify(data), ttl);
+    this._updateSnapshot(data);
     return data;
   }
 
