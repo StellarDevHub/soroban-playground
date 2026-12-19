@@ -172,6 +172,11 @@ const MAX_WORKERS = Math.min(
   Number.parseInt(process.env.COMPILE_WORKERS || '4', 10),
   4
 );
+// Maximum number of jobs allowed to wait in queue before shedding load (#2375).
+const MAX_QUEUE_DEPTH = Number.parseInt(
+  process.env.COMPILE_MAX_QUEUE_DEPTH || '32',
+  10
+);
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CACHE_BYTES = 1024 * 1024 * 1024;
 const MEMORY_CACHE_TTL_MS = Number.parseInt(
@@ -235,6 +240,23 @@ export class CompileValidationError extends Error {
     this.code = code;
     this.details = details;
     this.statusCode = 400;
+  }
+}
+
+// Raised when the compile queue is full (#2375).
+// Routes should map this to HTTP 429 and forward the retryAfterSeconds hint.
+export class CompileQueueFullError extends Error {
+  constructor(queueDepth, maxDepth) {
+    super(
+      `Compile queue is full (${queueDepth}/${maxDepth}). Try again shortly.`
+    );
+    this.name = 'CompileQueueFullError';
+    this.code = 'COMPILE_QUEUE_FULL';
+    this.statusCode = 429;
+    this.queueDepth = queueDepth;
+    this.maxDepth = maxDepth;
+    // Rough back-off hint: assume ~10 s average compile; at least 1 s.
+    this.retryAfterSeconds = Math.max(1, Math.ceil(queueDepth * 10 / maxDepth));
   }
 }
 
@@ -484,6 +506,14 @@ const workerPool = new WorkerPool(MAX_WORKERS);
 
 export async function compile(job) {
   validateCompileJob(job);
+
+  // ── #2375: shed load when the queue is too deep ───────────────────────────
+  // `active` tracks in-flight worker jobs; `queue.length` is the pending list.
+  const pendingDepth = active + queue.length;
+  if (pendingDepth >= MAX_QUEUE_DEPTH) {
+    throw new CompileQueueFullError(pendingDepth, MAX_QUEUE_DEPTH);
+  }
+
   const hash = hashSource(job.code, job.dependencies || {});
 
   // ── BE-11: content-addressed cache lookup (S3 + Redis + LRU) ──────────────
@@ -618,6 +648,12 @@ export function getCompileStats() {
     memoryPeakBytes,
     active,
     queueLength: queue.length,
+    // #2375: autoscaling / backpressure signals
+    maxWorkers: MAX_WORKERS,
+    maxQueueDepth: MAX_QUEUE_DEPTH,
+    workerUtilization: MAX_WORKERS > 0 ? active / MAX_WORKERS : 0,
+    queueUtilization:
+      MAX_QUEUE_DEPTH > 0 ? queue.length / MAX_QUEUE_DEPTH : 0,
   };
 }
 
@@ -650,6 +686,8 @@ export { workerPool, queueBus as compileProgressBus, compilationCacheService };
 
 export const compileService = {
   validateCompileJob,
+  CompileValidationError,
+  CompileQueueFullError,
   hashSource,
   compile,
   compileQueued,
