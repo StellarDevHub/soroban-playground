@@ -245,6 +245,76 @@ describe('AuthService', () => {
         expect.any(Number)
       );
       expect(jwt.sign).toHaveBeenCalledTimes(2);
+      expect(redisService.set).toHaveBeenCalledWith(
+        'grace_rotation:r-jti',
+        expect.stringContaining('"deviceId":"unknown-device"'),
+        10
+      );
+    });
+
+    it('theft simulation: replaying a rotated-away token from a device with no matching grace-window record revokes the whole family', async () => {
+      const decoded = {
+        sub: 1,
+        type: 'refresh',
+        jti: 'r-jti',
+        familyId: 'f-id',
+        exp: Math.floor(Date.now() / 1000) + 1000,
+      };
+      jwt.verify.mockReturnValue(decoded);
+      // Token was already rotated by the legitimate client, but either no
+      // grace record exists (expired/never issued) or it belongs to a
+      // different device than the one presenting it now.
+      redisService.get.mockImplementation(async (key) => {
+        if (key === 'used_refresh:r-jti') return '1';
+        if (key === 'grace_rotation:r-jti') return null;
+        return null;
+      });
+
+      await expect(
+        authService.rotateRefreshToken('token', 'attacker-device')
+      ).rejects.toThrow('Refresh token reuse detected. Family invalidated.');
+      expect(redisService.set).toHaveBeenCalledWith(
+        'bl_family:f-id',
+        '1',
+        7 * 24 * 60 * 60
+      );
+    });
+
+    it('concurrent-tab rotation: replaying the same stale token from the same device within the grace window replays the prior rotation instead of revoking the family', async () => {
+      const decoded = {
+        sub: 1,
+        type: 'refresh',
+        jti: 'r-jti',
+        familyId: 'f-id',
+        exp: Math.floor(Date.now() / 1000) + 1000,
+      };
+      jwt.verify.mockReturnValue(decoded);
+      redisService.get.mockImplementation(async (key) => {
+        if (key === 'used_refresh:r-jti') return '1';
+        if (key === 'grace_rotation:r-jti') {
+          return JSON.stringify({
+            deviceId: 'tab-a-and-b-device',
+            accessToken: 'already-rotated-access',
+            refreshToken: 'already-rotated-refresh',
+          });
+        }
+        return null;
+      });
+
+      const result = await authService.rotateRefreshToken(
+        'token',
+        'tab-a-and-b-device'
+      );
+
+      expect(result).toEqual({
+        accessToken: 'already-rotated-access',
+        refreshToken: 'already-rotated-refresh',
+      });
+      expect(redisService.set).not.toHaveBeenCalledWith(
+        'bl_family:f-id',
+        expect.anything(),
+        expect.anything()
+      );
     });
   });
 
