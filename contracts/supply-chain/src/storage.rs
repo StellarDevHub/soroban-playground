@@ -4,8 +4,8 @@
 use soroban_sdk::{Address, Env};
 
 use crate::types::{
-    Checkpoint, ColdChainSla, DataKey, Error, InstanceKey, PenaltyRecord, Product, QualityReport,
-    TemperatureLog,
+    Checkpoint, ColdChainSla, CustodyState, CustodyTransfer, DataKey, Error, InstanceKey,
+    LotRegistry, PenaltyRecord, Product, QualityReport, TemperatureLog,
 };
 
 pub fn is_initialized(env: &Env) -> bool {
@@ -175,4 +175,36 @@ pub fn get_penalty_record(env: &Env, id: u32) -> Result<PenaltyRecord, Error> {
         .persistent()
         .get(&DataKey::Penalty(id))
         .ok_or(Error::PenaltyNotFound)
+}
+
+// ── Lot / custody ─────────────────────────────────────────────────────────────
+
+pub fn set_lot(env: &Env, lot: &LotRegistry) {
+    env.storage().persistent().set(&DataKey::Lot(lot.lot_hash), lot);
+}
+pub fn get_lot(env: &Env, lot_hash: u64) -> Result<LotRegistry, Error> {
+    env.storage().persistent().get(&DataKey::Lot(lot_hash)).ok_or(Error::LotNotRegistered)
+}
+pub fn has_lot(env: &Env, lot_hash: u64) -> bool {
+    env.storage().persistent().has(&DataKey::Lot(lot_hash))
+}
+
+pub fn set_custody_state(env: &Env, state: &CustodyState) {
+    env.storage().persistent().set(&DataKey::CustodyState(state.lot_hash), state);
+}
+pub fn get_custody_state(env: &Env, lot_hash: u64) -> Result<CustodyState, Error> {
+    env.storage().persistent().get(&DataKey::CustodyState(lot_hash)).ok_or(Error::LotNotRegistered)
+}
+
+pub fn get_transfer_count(env: &Env, lot_hash: u64) -> u32 {
+    env.storage().persistent().get(&DataKey::CustodyTransferCount(lot_hash)).unwrap_or(0)
+}
+pub fn set_transfer_count(env: &Env, lot_hash: u64, v: u32) {
+    env.storage().persistent().set(&DataKey::CustodyTransferCount(lot_hash), &v);
+}
+pub fn set_transfer(env: &Env, t: &CustodyTransfer) {
+    env.storage().persistent().set(&DataKey::CustodyTransfer(t.lot_hash, t.index), t);
+}
+pub fn get_transfer(env: &Env, lot_hash: u64, index: u32) -> Result<CustodyTransfer, Error> {
+    env.storage().persistent().get(&DataKey::CustodyTransfer(lot_hash, index)).ok_or(Error::InvalidEndorsement)
 }

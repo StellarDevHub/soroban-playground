@@ -11,10 +11,13 @@ mod rights_test;
 mod test;
 
 use crate::storage::{
-    get_license, get_revenue_share, get_song, get_usage_record, is_initialized, set_initialized,
-    set_license, set_revenue_share, set_song, set_usage_record,
+    get_license, get_payee_entitlement, get_revenue_share, get_royalty_policy, get_song,
+    get_usage_record, is_initialized, set_initialized, set_license, set_payee_entitlement,
+    set_revenue_share, set_royalty_policy, set_song, set_usage_record,
 };
-use crate::types::{Error, License, RevenueShare, Song, Split, UsageRecord};
+use crate::types::{
+    Error, License, PayeeEntitlement, RevenueShare, RoyaltyPolicy, Song, Split, UsageRecord,
+};
 use rights::{
     allocate, transfer_payment, validate_metadata, validate_terms, LicenseKind, LicenseTerms,
     MusicMetadata, RightsError, RoyaltyPayment,
@@ -532,6 +535,205 @@ impl MusicRoyalty {
             (song_id, licensee, agreement.price),
         );
         Ok(payments)
+    }
+}
+
+
+    // ── Micro-royalty accumulation ────────────────────────────────────────────
+
+    /// Configure off-transfer royalty accounting policy. Admin-only after first set.
+    pub fn configure_royalty_policy(
+        env: Env,
+        admin: Address,
+        dust_threshold: i128,
+        dormancy_period_seconds: u64,
+    ) -> Result<(), Error> {
+        admin.require_auth();
+        if dust_threshold < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if let Some(existing) = get_royalty_policy(&env) {
+            if existing.admin != admin {
+                return Err(Error::Unauthorized);
+            }
+        }
+        set_royalty_policy(
+            &env,
+            &RoyaltyPolicy {
+                admin,
+                dust_threshold,
+                dormancy_period_seconds,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn get_royalty_policy_info(env: Env) -> Option<RoyaltyPolicy> {
+        get_royalty_policy(&env)
+    }
+
+    /// Accrue per-stream royalty entitlement off-transfer.
+    /// Uses error-feedback accounting so rounding remainders are carried forward per payee.
+    pub fn credit_stream_royalty(
+        env: Env,
+        song_id: String,
+        stream_revenue: i128,
+    ) -> Result<(), Error> {
+        if stream_revenue <= 0 {
+            return Err(Error::ZeroAmount);
+        }
+        let song = get_song(&env, song_id.clone()).ok_or(Error::SongNotFound)?;
+        let now = env.ledger().timestamp();
+        let mut share = get_revenue_share(&env, song_id.clone()).unwrap_or(RevenueShare {
+            song_id: song_id.clone(),
+            total_revenue: 0,
+            distributed_revenue: 0,
+            pending_distribution: 0,
+            last_distribution_timestamp: now,
+        });
+        share.total_revenue = share
+            .total_revenue
+            .checked_add(stream_revenue)
+            .ok_or(Error::Overflow)?;
+
+        let mut distributed_now: i128 = 0;
+        for split in song.splits.iter() {
+            let mut entitlement = get_payee_entitlement(
+                &env,
+                song_id.clone(),
+                split.account.clone(),
+            )
+            .unwrap_or(PayeeEntitlement {
+                song_id: song_id.clone(),
+                payee: split.account.clone(),
+                settled_total: 0,
+                swept_total: 0,
+                pending_units: 0,
+                carry_numerator: 0,
+                last_accrual_at: 0,
+                last_settlement_at: 0,
+            });
+
+            let numerator = stream_revenue
+                .checked_mul(split.share as i128)
+                .ok_or(Error::Overflow)?
+                .checked_add(entitlement.carry_numerator)
+                .ok_or(Error::Overflow)?;
+            let whole = numerator / (TOTAL_SHARE_BASIS_POINTS as i128);
+            let carry = numerator % (TOTAL_SHARE_BASIS_POINTS as i128);
+
+            entitlement.pending_units = entitlement
+                .pending_units
+                .checked_add(whole)
+                .ok_or(Error::Overflow)?;
+            entitlement.carry_numerator = carry;
+            entitlement.last_accrual_at = now;
+            distributed_now = distributed_now.checked_add(whole).ok_or(Error::Overflow)?;
+
+            set_payee_entitlement(&env, song_id.clone(), split.account.clone(), &entitlement);
+        }
+
+        share.pending_distribution = share
+            .pending_distribution
+            .checked_add(distributed_now)
+            .ok_or(Error::Overflow)?;
+        share.last_distribution_timestamp = now;
+        set_revenue_share(&env, song_id.clone(), &share);
+        Ok(())
+    }
+
+    /// Settle a payee's accrued balance only when it meets the dust threshold.
+    /// Sub-threshold balances remain in the on-chain ledger (not lost).
+    pub fn settle_payee_royalty(
+        env: Env,
+        song_id: String,
+        payee: Address,
+    ) -> Result<i128, Error> {
+        let mut entitlement = get_payee_entitlement(&env, song_id.clone(), payee.clone())
+            .ok_or(Error::NoPendingSettlement)?;
+        let policy = get_royalty_policy(&env).ok_or(Error::NotInitialized)?;
+        if entitlement.pending_units <= 0 || entitlement.pending_units < policy.dust_threshold {
+            return Err(Error::DustBelowThreshold);
+        }
+
+        let amount = entitlement.pending_units;
+        entitlement.pending_units = 0;
+        entitlement.settled_total = entitlement
+            .settled_total
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        entitlement.last_settlement_at = env.ledger().timestamp();
+        set_payee_entitlement(&env, song_id.clone(), payee.clone(), &entitlement);
+
+        let mut share = get_revenue_share(&env, song_id.clone()).ok_or(Error::SongNotFound)?;
+        share.pending_distribution = share.pending_distribution.checked_sub(amount).unwrap_or(0);
+        share.distributed_revenue = share
+            .distributed_revenue
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        share.last_distribution_timestamp = env.ledger().timestamp();
+        set_revenue_share(&env, song_id.clone(), &share);
+
+        env.events()
+            .publish((symbol_short!("settle"),), (song_id, payee, amount));
+        Ok(amount)
+    }
+
+    /// Governance sweep of dormant sub-threshold dust after extended dormancy.
+    /// Emits a public notice event; balances are not swept before dormancy elapses.
+    pub fn sweep_dormant_dust(
+        env: Env,
+        song_id: String,
+        payee: Address,
+    ) -> Result<i128, Error> {
+        let policy = get_royalty_policy(&env).ok_or(Error::NotInitialized)?;
+        policy.admin.require_auth();
+        let mut entitlement = get_payee_entitlement(&env, song_id.clone(), payee.clone())
+            .ok_or(Error::NoPendingSettlement)?;
+        if entitlement.pending_units <= 0 || entitlement.pending_units >= policy.dust_threshold {
+            return Err(Error::NoPendingSettlement);
+        }
+        let now = env.ledger().timestamp();
+        let last_activity = if entitlement.last_accrual_at > entitlement.last_settlement_at {
+            entitlement.last_accrual_at
+        } else {
+            entitlement.last_settlement_at
+        };
+        if now < last_activity.saturating_add(policy.dormancy_period_seconds) {
+            return Err(Error::DormancyNotReached);
+        }
+
+        let amount = entitlement.pending_units;
+        entitlement.pending_units = 0;
+        entitlement.swept_total = entitlement
+            .swept_total
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        entitlement.last_settlement_at = now;
+        set_payee_entitlement(&env, song_id.clone(), payee.clone(), &entitlement);
+
+        let mut share = get_revenue_share(&env, song_id.clone()).ok_or(Error::SongNotFound)?;
+        share.pending_distribution = share.pending_distribution.checked_sub(amount).unwrap_or(0);
+        share.distributed_revenue = share
+            .distributed_revenue
+            .checked_add(amount)
+            .ok_or(Error::Overflow)?;
+        share.last_distribution_timestamp = now;
+        set_revenue_share(&env, song_id.clone(), &share);
+
+        env.events().publish(
+            (symbol_short!("dustsweep"),),
+            (song_id, payee, amount, last_activity, now),
+        );
+        Ok(amount)
+    }
+
+    pub fn get_payee_entitlement_info(
+        env: Env,
+        song_id: String,
+        payee: Address,
+    ) -> Option<PayeeEntitlement> {
+        get_payee_entitlement(&env, song_id, payee)
     }
 }
 

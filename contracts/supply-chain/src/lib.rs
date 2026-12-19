@@ -443,4 +443,110 @@ impl SupplyChain {
     pub fn product_count(env: Env) -> u32 {
         get_product_count(&env)
     }
+
+    // ── Custody endorsement chain ─────────────────────────────────────────────
+
+    /// Register a physical lot bound to a product. Emits a verified issuance event.
+    pub fn register_lot(
+        env: Env,
+        caller: Address,
+        product_id: u32,
+        lot_hash: u64,
+        initial_custodian: Address,
+    ) -> Result<(), Error> {
+        caller.require_auth();
+        let admin = get_admin(&env)?;
+        let product = get_product(&env, product_id)?;
+        if caller != admin && caller != product.owner {
+            return Err(Error::Unauthorized);
+        }
+        if has_lot(&env, lot_hash) {
+            return Err(Error::LotAlreadyRegistered);
+        }
+        let now = env.ledger().timestamp();
+        let lot = LotRegistry { product_id, lot_hash, issuer: caller.clone(), issued_at: now, active: true };
+        set_lot(&env, &lot);
+        let state = CustodyState { lot_hash, current_custodian: initial_custodian.clone(), last_transfer_hash: lot_hash, transfer_count: 0 };
+        set_custody_state(&env, &state);
+        env.events().publish((soroban_sdk::symbol_short!("lot_reg"),), (product_id, lot_hash, initial_custodian, caller));
+        Ok(())
+    }
+
+    /// Endorsement-chained custody transfer. Rejects forged/counterfeit insertions.
+    pub fn transfer_custody(
+        env: Env,
+        from: Address,
+        to: Address,
+        lot_hash: u64,
+        prev_hash: u64,
+        endorsement_hash: u64,
+        regulated_lane: bool,
+        shipper: Option<Address>,
+        customs: Option<Address>,
+        receiver: Option<Address>,
+    ) -> Result<u32, Error> {
+        from.require_auth();
+        let lot = get_lot(&env, lot_hash)?;
+        if !lot.active {
+            return Err(Error::LotNotRegistered);
+        }
+        let mut state = get_custody_state(&env, lot_hash)?;
+        if state.current_custodian != from {
+            return Err(Error::NotCurrentCustodian);
+        }
+        // Endorsement chain: must reference and extend previous transfer hash.
+        if prev_hash != state.last_transfer_hash {
+            return Err(Error::InvalidEndorsement);
+        }
+        if endorsement_hash == 0 || endorsement_hash == prev_hash {
+            return Err(Error::CounterfeitTransfer);
+        }
+        // Multi-party handoff for regulated lanes.
+        if regulated_lane {
+            let shipper = shipper.ok_or(Error::MissingCounterSignature)?;
+            let customs = customs.ok_or(Error::MissingCounterSignature)?;
+            let receiver = receiver.ok_or(Error::MissingCounterSignature)?;
+            shipper.require_auth();
+            customs.require_auth();
+            receiver.require_auth();
+            if receiver != to {
+                return Err(Error::MissingCounterSignature);
+            }
+        } else {
+            // Receiver acknowledgement still required.
+            to.require_auth();
+        }
+
+        let index = get_transfer_count(&env, lot_hash) + 1;
+        let transfer = CustodyTransfer {
+            lot_hash,
+            index,
+            from: from.clone(),
+            to: to.clone(),
+            prev_hash,
+            endorsement_hash,
+            timestamp: env.ledger().timestamp(),
+            regulated_lane,
+        };
+        set_transfer(&env, &transfer);
+        set_transfer_count(&env, lot_hash, index);
+        state.current_custodian = to.clone();
+        state.last_transfer_hash = endorsement_hash;
+        state.transfer_count = index;
+        set_custody_state(&env, &state);
+        env.events().publish((soroban_sdk::symbol_short!("custody"),), (lot_hash, index, from, to, endorsement_hash));
+        Ok(index)
+    }
+
+    pub fn get_lot(env: Env, lot_hash: u64) -> Result<LotRegistry, Error> {
+        get_lot(&env, lot_hash)
+    }
+
+    pub fn get_custody_state_info(env: Env, lot_hash: u64) -> Result<CustodyState, Error> {
+        get_custody_state(&env, lot_hash)
+    }
+
+    pub fn get_custody_transfer(env: Env, lot_hash: u64, index: u32) -> Result<CustodyTransfer, Error> {
+        get_transfer(&env, lot_hash, index)
+    }
 }
