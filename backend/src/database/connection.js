@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createSpan } from '../utils/tracing.js';
 import { dbQueryDuration, dbQueriesTotal } from '../routes/metrics.js';
+import { registerRotationTarget } from '../services/credentialRotationService.js';
 
 const filename = fileURLToPath(import.meta.url);
 const dirname = path.dirname(filename);
@@ -152,6 +153,7 @@ export async function initializeDatabase(options = {}) {
 
   try {
     db = await openDatabase(options);
+    registerDatabaseRotationTarget();
     console.log('Database initialized successfully');
     return db;
   } catch (error) {
@@ -200,4 +202,35 @@ export async function closeDatabase() {
     await db.close();
     db = null;
   }
+}
+
+/**
+ * Registers this connection as the "database" credential-rotation target.
+ * `refreshDatabaseConnection` already did the hard part (atomic swap + grace
+ * -period close of the old handle) before credentialRotationService.js
+ * existed — this just adds the dual-credential KMS envelope, the
+ * readiness check (open the candidate file and run a trivial query before
+ * anything live swaps to it), and the cluster-wide staggered-rollout lock
+ * on top of it.
+ *
+ * Note: `backend/src/database/pool.js` is a separate, optional PostgreSQL
+ * read-replica layer that nothing in this backend currently calls
+ * `initPool()` on — it registers itself under the distinct
+ * "database-pg-replica-pool" kind rather than "database" so the two don't
+ * collide if that layer is ever wired up.
+ */
+export function registerDatabaseRotationTarget() {
+  registerRotationTarget('database', {
+    readinessCheck: async (filename) => {
+      const probe = await openDatabase({ filename, seedSampleData: false });
+      try {
+        await probe.get('SELECT 1');
+      } finally {
+        await probe.close().catch(() => {});
+      }
+    },
+    applyRotation: async (filename) => {
+      await refreshDatabaseConnection({ filename });
+    },
+  });
 }

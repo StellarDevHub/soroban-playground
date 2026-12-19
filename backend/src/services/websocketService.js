@@ -12,6 +12,10 @@ import {
   decodeMessage,
   MSG_TYPE,
 } from '../websocket/jsonPatchSync.ts';
+import { registerRotationTarget } from './credentialRotationService.js';
+
+const REDIS_ROTATION_DRAIN_GRACE_MS =
+  parseInt(process.env.REDIS_ROTATION_DRAIN_GRACE_MS, 10) || 60 * 1000;
 
 const HEARTBEAT_INTERVAL_MS = 30000;
 const PONG_TIMEOUT_MS = 5000;
@@ -56,6 +60,11 @@ class WebSocketService {
     this.timer = setInterval(() => this.heartbeat(), this.heartbeatIntervalMs);
     this.timer.unref?.();
     this.wss.on('close', () => this.close());
+
+    registerRotationTarget('redis', {
+      readinessCheck: (url) => this._checkRedisCredential(url),
+      applyRotation: (url) => this._applyRedisCredential(url),
+    });
   }
 
   async init() {
@@ -63,6 +72,55 @@ class WebSocketService {
     await this.sub.connect();
     await this.sub.subscribe(BROADCAST_CHANNEL);
     await this.sub.subscribe(PATCH_CHANNEL);
+  }
+
+  /**
+   * Verifies a candidate Redis URL is reachable before anything live is
+   * swapped to it — part of the readiness-gated rotation handshake in
+   * credentialRotationService.js.
+   */
+  async _checkRedisCredential(redisUrl) {
+    const probe = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 1 });
+    try {
+      await probe.connect();
+      await probe.ping();
+    } finally {
+      probe.disconnect();
+    }
+  }
+
+  /**
+   * Swaps pub/sub over to a new Redis URL that has already passed
+   * `_checkRedisCredential`. The new sub client re-subscribes to every
+   * channel before it takes over message handling, so no broadcast is
+   * missed during the swap. The previous pub/sub clients are left
+   * connected — not disconnected immediately — so anything already queued
+   * on them (e.g. in-flight `publish` calls) completes; they are
+   * disconnected after REDIS_ROTATION_DRAIN_GRACE_MS.
+   */
+  async _applyRedisCredential(redisUrl) {
+    const nextPub = new Redis(redisUrl, { lazyConnect: true });
+    const nextSub = new Redis(redisUrl, { lazyConnect: true });
+
+    await nextPub.connect();
+    await nextSub.connect();
+    await nextSub.subscribe(BROADCAST_CHANNEL);
+    await nextSub.subscribe(PATCH_CHANNEL);
+    nextSub.on('message', (channel, message) => {
+      if (channel === BROADCAST_CHANNEL) this.handleRedisMessage(message);
+      else if (channel === PATCH_CHANNEL) this.handleRedisPatch(message);
+    });
+
+    const previousPub = this.pub;
+    const previousSub = this.sub;
+    this.pub = nextPub;
+    this.sub = nextSub;
+
+    const timer = setTimeout(() => {
+      previousPub.disconnect();
+      previousSub.disconnect();
+    }, REDIS_ROTATION_DRAIN_GRACE_MS);
+    if (timer.unref) timer.unref();
   }
 
   extractResumeToken(req) {

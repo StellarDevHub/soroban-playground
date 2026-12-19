@@ -320,6 +320,41 @@ export const sorobanRpcCallsTotal = new client.Counter({
 });
 register.registerMetric(sorobanRpcCallsTotal);
 
+// Credential rotation (database/Redis secret) observability
+export const credentialVersionGauge = new client.Gauge({
+  name: 'credential_rotation_version',
+  help: 'Secret version currently active for a given credential kind on this instance',
+  labelNames: ['kind', 'instance'],
+});
+register.registerMetric(credentialVersionGauge);
+
+export const credentialRotationDuration = new client.Histogram({
+  name: 'credential_rotation_duration_seconds',
+  help: 'Time taken to complete a zero-downtime credential rotation',
+  labelNames: ['kind', 'status'],
+  buckets: [0.1, 0.5, 1, 2, 5, 10, 30],
+});
+register.registerMetric(credentialRotationDuration);
+
+// Backup restore verification observability
+export const backupRestoreDurationSeconds = new client.Gauge({
+  name: 'backup_restore_duration_seconds',
+  help: 'Duration of the most recent encrypted backup restore verification',
+});
+register.registerMetric(backupRestoreDurationSeconds);
+
+export const backupRestoreRpoSeconds = new client.Gauge({
+  name: 'backup_restore_rpo_seconds',
+  help: 'Age (recovery point objective) of the backup snapshot that was last restore-verified, in seconds',
+});
+register.registerMetric(backupRestoreRpoSeconds);
+
+export const backupRestoreVerificationStatus = new client.Gauge({
+  name: 'backup_restore_verification_status',
+  help: '1 if the most recent scheduled restore verification passed, 0 if it failed',
+});
+register.registerMetric(backupRestoreVerificationStatus);
+
 router.get('/', metricsAuthMiddleware(), async (req, res) => {
   try {
     updateSystemMetrics();

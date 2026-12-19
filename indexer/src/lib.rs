@@ -3,6 +3,7 @@
 //! `main.rs` wires these together.
 
 pub mod audit;
+pub mod backfill;
 pub mod db;
 pub mod graphql;
 pub mod quorum;

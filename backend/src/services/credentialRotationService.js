@@ -411,3 +411,164 @@ export class CredentialRotationService {
 
 export const credentialRotationService = new CredentialRotationService();
 export default credentialRotationService;
+
+// ── Dual-credential acceptance, staggered cluster rollout, and audit ──────────
+//
+// The class above (issue #738) already gives one process atomic rotation
+// with rollback and a consumer-refresh hook (`onRotate`) — but every
+// instance in a cluster that calls `rotate()` independently reconnects at
+// once, and nothing lets a consumer explicitly fall back to the
+// pre-rotation secret if the new one isn't valid yet against a backing
+// store that hasn't caught up. The functions below close those two gaps
+// on top of the existing engine rather than beside it: `rotateCredential`
+// drives the same `rotate()`/`onRotate` machinery through a distributed
+// lock so only one instance applies a given rotation at a time, and
+// `getCredentialWithFallback` gives a consumer an explicit way to retry
+// against `getPreviousCredential` within the window before the old
+// secret is actually revoked upstream.
+
+import Redis from 'ioredis';
+import { DistributedLockManager } from '../utils/redlock.ts';
+import {
+  credentialVersionGauge,
+  credentialRotationDuration,
+} from '../routes/metrics.js';
+
+const DEFAULT_ROTATION_LOCK_TTL_MS = 30_000;
+
+export const ROTATION_INSTANCE_ID =
+  process.env.HOSTNAME ||
+  process.env.FLY_ALLOC_ID ||
+  `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+
+const _targets = new Map(); // kind -> { readinessCheck, applyRotation, unsubscribe }
+const _versions = new Map(); // kind -> local rotation counter, for the audit trail
+let _lockManager = null;
+
+/**
+ * The staggered-rollout lock deliberately lives on its own Redis
+ * connection (CREDENTIAL_LOCK_REDIS_URL), separate from whichever
+ * connection is itself being rotated under kind "redis" — coordinating a
+ * Redis credential rotation over a connection that is mid-rotation is a
+ * chicken-and-egg problem. Falling back to REDIS_URL is fine for
+ * database-only rotations or single-node deployments.
+ */
+function getLockManager() {
+  if (_lockManager) return _lockManager;
+  const lockRedisUrl =
+    process.env.CREDENTIAL_LOCK_REDIS_URL ||
+    process.env.REDIS_URL ||
+    'redis://127.0.0.1:6379';
+  _lockManager = new DistributedLockManager([
+    new Redis(lockRedisUrl, { lazyConnect: true }),
+  ]);
+  return _lockManager;
+}
+
+/**
+ * Registers how credential `kind` is verified and applied on this
+ * instance, and wires `applyRotation` up as an `onRotate` listener so the
+ * existing atomic rotate()/rollback machinery drives it. Safe to call
+ * again for the same kind (e.g. on hot-reload) — the previous listener is
+ * unsubscribed first.
+ */
+export function registerRotationTarget(kind, { readinessCheck, applyRotation } = {}) {
+  if (typeof applyRotation !== 'function') {
+    throw new TypeError(
+      `registerRotationTarget("${kind}") requires an applyRotation(secret) function`
+    );
+  }
+  _targets.get(kind)?.unsubscribe?.();
+  const unsubscribe = credentialRotationService.onRotate(kind, applyRotation);
+  _targets.set(kind, { readinessCheck, applyRotation, unsubscribe });
+}
+
+/**
+ * Rotates `kind` to `newSecret`, serialized across the cluster via the
+ * distributed lock so instances don't all reconnect at once. Runs the
+ * registered readiness check against the candidate secret before calling
+ * into `credentialRotationService.rotate()` — which seals it, swaps it in,
+ * fires `applyRotation` via the existing `onRotate` hook, and rolls the
+ * whole thing back (restoring the previous secret and re-invoking
+ * `applyRotation` with it) if any of that throws. Records a per-instance
+ * version and timestamp to `credential_rotation_version` for audit.
+ */
+export async function rotateCredential(kind, newSecret, { lockTtlMs } = {}) {
+  const target = _targets.get(kind);
+  if (!target) {
+    throw new Error(
+      `No rotation target registered for credential kind "${kind}" — call registerRotationTarget() first`
+    );
+  }
+
+  const lockManager = getLockManager();
+  const startedAt = process.hrtime.bigint();
+  return lockManager.using(
+    `credential-rotation:${kind}`,
+    lockTtlMs ?? DEFAULT_ROTATION_LOCK_TTL_MS,
+    async () => {
+      let status = 'success';
+      try {
+        if (target.readinessCheck) {
+          await target.readinessCheck(newSecret);
+        }
+
+        await credentialRotationService.rotate({ [kind]: newSecret });
+
+        const version = (_versions.get(kind) || 0) + 1;
+        _versions.set(kind, version);
+        credentialVersionGauge.set(
+          { kind, instance: ROTATION_INSTANCE_ID },
+          version
+        );
+        return {
+          kind,
+          instance: ROTATION_INSTANCE_ID,
+          rotatedAt: new Date().toISOString(),
+          version,
+        };
+      } catch (err) {
+        status = 'failed';
+        throw err;
+      } finally {
+        const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+        credentialRotationDuration.observe({ kind, status }, seconds);
+      }
+    }
+  );
+}
+
+/**
+ * Reads credential `name`, verifying it with `verify(value)` when given.
+ * If verification throws, falls back to `getPreviousCredential(name)` and
+ * verifies that instead — the actual dual-credential acceptance window: a
+ * consumer that fails to authenticate with the just-rotated secret (e.g.
+ * because the backing store hasn't caught up to the new value yet) can
+ * retry with the one that was in effect immediately before this rotation,
+ * rather than failing the request outright. `verify` should throw on
+ * failure and resolve on success; it is never called at all when omitted.
+ */
+export async function getCredentialWithFallback(name, verify) {
+  const current = await credentialRotationService.getCredential(name);
+  if (current === undefined) {
+    throw new Error(`Unknown credential "${name}"`);
+  }
+  if (!verify) return current;
+
+  try {
+    await verify(current);
+    return current;
+  } catch (err) {
+    const previous = await credentialRotationService.getPreviousCredential(name);
+    if (previous === undefined) throw err;
+    await verify(previous);
+    return previous;
+  }
+}
+
+/** Test/internal only. */
+export function _resetRotationTestState() {
+  _targets.clear();
+  _versions.clear();
+  _lockManager = null;
+}
