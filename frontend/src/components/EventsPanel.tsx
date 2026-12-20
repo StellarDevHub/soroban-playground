@@ -16,7 +16,7 @@
  *   />
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Trash2 } from "lucide-react";
 import {
   List,
@@ -258,6 +258,9 @@ export function EventsPanel({
 
   const listRef = useListRef(null);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [missedCount, setMissedCount] = useState(0);
+  const anchorIndexRef = useRef(0);
+  const previousLengthRef = useRef(filteredEvents.length);
 
   useEffect(() => {
     if (!autoScroll || filteredEvents.length === 0) return;
@@ -267,8 +270,19 @@ export function EventsPanel({
     });
   }, [autoScroll, filteredEvents.length]);
 
+  useEffect(() => {
+    const delta = filteredEvents.length - previousLengthRef.current;
+    if (delta > 0 && !autoScroll) setMissedCount((count) => count + delta);
+    if (autoScroll) setMissedCount(0);
+    if (!autoScroll && filteredEvents.length > 0) {
+      listRef.current?.scrollToRow({ index: Math.min(anchorIndexRef.current, filteredEvents.length - 1), align: "start" });
+    }
+    previousLengthRef.current = filteredEvents.length;
+  }, [autoScroll, filteredEvents.length]);
+
   const handleRowsRendered = useCallback(
-    ({ stopIndex }: { stopIndex: number }) => {
+    ({ startIndex, stopIndex }: { startIndex: number; stopIndex: number }) => {
+      anchorIndexRef.current = startIndex;
       setAutoScroll(stopIndex >= filteredEvents.length - 1);
     },
     [filteredEvents.length],
@@ -384,11 +398,21 @@ export function EventsPanel({
                 : "No events yet. Waiting for on-chain activity."}
           </p>
         ) : (
-          <div className="h-[360px] min-h-[200px]">
+          <div className="h-[360px] min-h-[200px]" onWheel={() => setAutoScroll(false)}>
             {status === "fallback" && (
               <div className="px-4 py-1.5 text-[10px] text-center text-blue-300 bg-blue-500/10 border-b border-white/5">
                 WebSocket disconnected. Falling back to REST polling.
               </div>
+            )}
+            {!autoScroll && missedCount > 0 && (
+              <button
+                type="button"
+                className="absolute z-10 right-6 mt-2 rounded bg-cyan-600 px-2 py-1 text-[11px] text-white shadow"
+                onClick={() => { setAutoScroll(true); setMissedCount(0); listRef.current?.scrollToRow({ index: filteredEvents.length - 1, align: "end" }); }}
+                aria-label={`Jump to live events, ${missedCount} new events`}
+              >
+                Jump to live · {missedCount} new
+              </button>
             )}
             <List
               listRef={listRef}

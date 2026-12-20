@@ -2,6 +2,7 @@ import type { WasmMemoryProfile } from "./wasmInspector";
 
 /** Soroban linear memory is capped at four 64 KiB WebAssembly pages. */
 export const WASM_PAGE_BYTES = 64 * 1024;
+export const SOROBAN_MEMORY_PAGE_COUNT = 4;
 export const SOROBAN_MEMORY_CEILING_BYTES = 4 * WASM_PAGE_BYTES;
 export const SOROBAN_MEMORY_WARNING_RATIO = 0.8;
 export const SOROBAN_MEMORY_WARNING_BYTES =
@@ -17,6 +18,69 @@ export interface MemorySegment {
   /** Percentage of the 256 KiB Soroban ceiling, not of the WASM file size. */
   percentage: number;
   color: readonly [number, number, number];
+}
+
+export interface PagedMemorySegment extends MemorySegment {
+  pages: number;
+  roundingErrorBytes: number;
+}
+
+export interface MemoryGrowthSnapshot {
+  at: number;
+  estimatedBytes: number;
+  actualBytes?: number;
+}
+
+export interface MemoryGrowthProjection {
+  projectedBytes: number;
+  ceilingBytes: number;
+  confidence: "estimated" | "measured" | "insufficient-data";
+  ceilingBreached: boolean;
+  observedErrorBytes?: number;
+}
+
+/** Linear projection of measured/estimated profile growth toward the ceiling. */
+export function projectMemoryGrowth(
+  snapshots: readonly MemoryGrowthSnapshot[],
+  at: number = Date.now(),
+): MemoryGrowthProjection {
+  if (snapshots.length === 0) {
+    return { projectedBytes: 0, ceilingBytes: SOROBAN_MEMORY_CEILING_BYTES, confidence: "insufficient-data", ceilingBreached: false };
+  }
+  const values = snapshots.map((snapshot) => snapshot.actualBytes ?? snapshot.estimatedBytes);
+  const measured = snapshots.some((snapshot) => snapshot.actualBytes !== undefined);
+  if (snapshots.length < 2) {
+    const projectedBytes = values[0]!;
+    return { projectedBytes, ceilingBytes: SOROBAN_MEMORY_CEILING_BYTES, confidence: measured ? "measured" : "insufficient-data", ceilingBreached: projectedBytes >= SOROBAN_MEMORY_CEILING_BYTES };
+  }
+  const first = snapshots[0]!;
+  const last = snapshots[snapshots.length - 1]!;
+  const slope = (values[values.length - 1]! - values[0]!) / Math.max(1, last.at - first.at);
+  const projectedBytes = Math.max(0, values[values.length - 1]! + slope * Math.max(0, at - last.at));
+  const observedErrorBytes = snapshots.every((snapshot) => snapshot.actualBytes !== undefined)
+    ? Math.abs((snapshots.at(-1)!.actualBytes ?? 0) - snapshots.at(-1)!.estimatedBytes)
+    : undefined;
+  return { projectedBytes, ceilingBytes: SOROBAN_MEMORY_CEILING_BYTES, confidence: measured ? "measured" : "estimated", ceilingBreached: projectedBytes >= SOROBAN_MEMORY_CEILING_BYTES, ...(observedErrorBytes === undefined ? {} : { observedErrorBytes }) };
+}
+
+export function roundToWasmPages(bytes: number): number {
+  return Math.max(0, Math.ceil(Math.max(0, bytes) / WASM_PAGE_BYTES));
+}
+
+/** Page-rounded view used when comparing estimates to instrumented WASM growth. */
+export function buildPagedMemorySegments(profile: WasmMemoryProfile): PagedMemorySegment[] {
+  const base = buildMemorySegments(profile);
+  const pages = base.map((segment) => roundToWasmPages(segment.bytes));
+  const allocated = Math.min(SOROBAN_MEMORY_PAGE_COUNT, pages.slice(0, 3).reduce((sum, value) => sum + value, 0));
+  const normalized = [...pages];
+  normalized[3] = Math.max(0, SOROBAN_MEMORY_PAGE_COUNT - allocated);
+  return base.map((segment, index) => ({
+    ...segment,
+    bytes: normalized[index]! * WASM_PAGE_BYTES,
+    pages: normalized[index]!,
+    percentage: Number(((normalized[index]! / SOROBAN_MEMORY_PAGE_COUNT) * 100).toFixed(1)),
+    roundingErrorBytes: normalized[index]! * WASM_PAGE_BYTES - segment.bytes,
+  }));
 }
 
 const SEGMENT_META: Record<
