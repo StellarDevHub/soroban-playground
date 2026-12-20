@@ -485,6 +485,7 @@ CREATE TABLE IF NOT EXISTS yjs_documents (
     snapshot TEXT NOT NULL DEFAULT '',
     state_vector TEXT NOT NULL DEFAULT '',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    compacted_through_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, document_id)
 );
 
@@ -494,6 +495,7 @@ CREATE TABLE IF NOT EXISTS yjs_document_updates (
     document_id TEXT NOT NULL,
     update_data TEXT NOT NULL,
     state_vector TEXT NOT NULL DEFAULT '',
+    checksum TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -513,5 +515,28 @@ CREATE TABLE IF NOT EXISTS workspace_files (
 
 CREATE INDEX IF NOT EXISTS idx_workspace_files_project
     ON workspace_files(project_id, path);
+
+-- Presigned multipart upload session lifecycle (#2363): tracks every
+-- initiated upload so abandoned sessions can be garbage-collected and
+-- completed objects can be checksum-verified before being registered.
+CREATE TABLE IF NOT EXISTS storage_upload_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    upload_id TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'initiated',
+    expected_sha256_base64 TEXT,
+    actual_sha256_base64 TEXT,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    completed_at DATETIME,
+    quarantined_at DATETIME,
+    purged_at DATETIME
+);
+
+CREATE INDEX IF NOT EXISTS idx_storage_sessions_status
+    ON storage_upload_sessions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_storage_sessions_key
+    ON storage_upload_sessions(bucket, object_key);
 
 

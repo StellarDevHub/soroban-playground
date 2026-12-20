@@ -15,12 +15,19 @@ import {
   DeleteObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Readable } from 'stream';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
+import client from 'prom-client';
+import { getDatabase } from '../database/connection.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -40,7 +47,7 @@ const STORAGE_CONFIG = {
 };
 
 // Initialize S3 client
-const sa3Client = new S3Client({
+const s3Client = new S3Client({
   endpoint: STORAGE_CONFIG.endpoint,
   region: STORAGE_CONFIG.region,
   credentials: {
@@ -251,6 +258,291 @@ async function streamToBuffer(stream) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   return Buffer.concat(chunks);
+}
+
+// --- Presigned upload session lifecycle (#2363) ---------------------------
+//
+// Abort an in-progress multipart upload after this long with no completion
+// call, and quarantine (rather than immediately delete) a bucket object
+// that has no matching completed session for this long before actually
+// purging it.
+const ABANDONED_SESSION_THRESHOLD_MS = 1000 * 60 * 60 * 24; // 24 hours
+const ORPHAN_QUARANTINE_GRACE_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+
+export const storageMetricsRegistry = new client.Registry();
+
+export const storageOrphanBytesGauge = new client.Gauge({
+  name: 'storage_orphan_bytes',
+  help: 'Bytes currently quarantined as orphaned storage objects',
+});
+storageMetricsRegistry.registerMetric(storageOrphanBytesGauge);
+
+export const storageSessionAbandonmentRate = new client.Gauge({
+  name: 'storage_session_abandonment_rate',
+  help: 'Fraction of resolved upload sessions (aborted or checksum-rejected) over the last reconciliation window',
+});
+storageMetricsRegistry.registerMetric(storageSessionAbandonmentRate);
+
+/**
+ * Begins a presigned multipart upload session. The caller (an authenticated
+ * API route, not this function) is responsible for deciding who may upload
+ * to `key`; this only tracks the session and issues the S3-native
+ * multipart upload id that per-part presigned URLs are built against.
+ *
+ * `expectedSha256Base64` binds the session to the hash the final assembled
+ * object must match (base64, matching S3's own `ChecksumSHA256` response
+ * shape) so a completed-but-wrong-content upload is rejected at
+ * registration instead of being stored as valid.
+ */
+export async function createUploadSession({
+  key,
+  bucket = STORAGE_CONFIG.bucket,
+  expectedSha256Base64 = null,
+  contentType,
+}) {
+  const command = new CreateMultipartUploadCommand({
+    Bucket: bucket,
+    Key: key,
+    ContentType: contentType,
+    ChecksumAlgorithm: 'SHA256',
+  });
+  const { UploadId } = await s3Client.send(command);
+
+  const db = getDatabase();
+  const result = await db.run(
+    `INSERT INTO storage_upload_sessions (upload_id, bucket, object_key, status, expected_sha256_base64)
+     VALUES (?, ?, ?, 'initiated', ?)`,
+    [UploadId, bucket, key, expectedSha256Base64]
+  );
+
+  return {
+    sessionId: result.lastID,
+    uploadId: UploadId,
+    bucket,
+    key,
+  };
+}
+
+/**
+ * Issues a presigned URL for one part of an in-progress multipart session.
+ * Requires @aws-sdk/s3-request-presigner (added alongside this change —
+ * not previously a dependency of this backend).
+ */
+export async function issuePresignedPartUrl({
+  uploadId,
+  key,
+  partNumber,
+  bucket = STORAGE_CONFIG.bucket,
+  expiresInSeconds = 900,
+}) {
+  const command = new UploadPartCommand({
+    Bucket: bucket,
+    Key: key,
+    UploadId: uploadId,
+    PartNumber: partNumber,
+  });
+  return getSignedUrl(s3Client, command, { expiresIn: expiresInSeconds });
+}
+
+/**
+ * Registers the completion of a multipart session: assembles the object on
+ * S3, then checks the resulting checksum against what the session was
+ * opened with. A mismatch deletes the just-created object immediately
+ * (CompleteMultipartUpload already materialized it, so there is nothing
+ * left to "abort" — only to remove) and marks the session
+ * `checksum_rejected` rather than leaving a bad object registered as valid.
+ */
+export async function completeUploadSession({
+  sessionId,
+  uploadId,
+  key,
+  bucket = STORAGE_CONFIG.bucket,
+  parts,
+}) {
+  const db = getDatabase();
+  const command = new CompleteMultipartUploadCommand({
+    Bucket: bucket,
+    Key: key,
+    UploadId: uploadId,
+    MultipartUpload: { Parts: parts },
+  });
+  const response = await s3Client.send(command);
+  const actualSha256Base64 = response.ChecksumSHA256 || null;
+
+  const session = await db.get(
+    'SELECT expected_sha256_base64 FROM storage_upload_sessions WHERE id = ?',
+    [sessionId]
+  );
+  const expected = session?.expected_sha256_base64 || null;
+
+  if (expected && actualSha256Base64 && expected !== actualSha256Base64) {
+    await s3Client.send(
+      new DeleteObjectCommand({ Bucket: bucket, Key: key })
+    );
+    await db.run(
+      `UPDATE storage_upload_sessions
+       SET status = 'checksum_rejected', actual_sha256_base64 = ?
+       WHERE id = ?`,
+      [actualSha256Base64, sessionId]
+    );
+    const error = new Error(
+      'Uploaded object checksum does not match the hash the session was opened with; the object has been deleted and was never registered as valid.'
+    );
+    error.code = 'CHECKSUM_MISMATCH';
+    throw error;
+  }
+
+  await db.run(
+    `UPDATE storage_upload_sessions
+     SET status = 'completed', actual_sha256_base64 = ?, completed_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [actualSha256Base64, sessionId]
+  );
+
+  return { key, bucket, checksum: actualSha256Base64 };
+}
+
+/**
+ * Garbage-collects multipart sessions that were initiated but never
+ * completed or explicitly aborted within ABANDONED_SESSION_THRESHOLD_MS,
+ * via S3's own AbortMultipartUpload (which frees the uploaded parts).
+ */
+export async function abortStaleUploadSessions({
+  olderThanMs = ABANDONED_SESSION_THRESHOLD_MS,
+} = {}) {
+  const db = getDatabase();
+  const cutoffIso = new Date(Date.now() - olderThanMs).toISOString();
+  const stale = await db.all(
+    `SELECT id, upload_id, bucket, object_key FROM storage_upload_sessions
+     WHERE status = 'initiated' AND created_at < ?`,
+    [cutoffIso]
+  );
+
+  const aborted = [];
+  for (const session of stale) {
+    try {
+      await s3Client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: session.bucket,
+          Key: session.object_key,
+          UploadId: session.upload_id,
+        })
+      );
+    } catch {
+      // Already gone (expired/aborted server-side) or never actually
+      // created any parts — either way, proceed to mark it aborted so it
+      // stops being swept every cycle.
+    }
+    await db.run(
+      `UPDATE storage_upload_sessions SET status = 'aborted' WHERE id = ?`,
+      [session.id]
+    );
+    aborted.push(session);
+  }
+  return aborted;
+}
+
+/**
+ * Nightly reconciliation: lists the bucket under `prefix` and flags any
+ * object with no matching 'completed' session row as an orphan, moving it
+ * to `quarantined` (not deleted) so a grace period passes before
+ * purgeQuarantinedOrphans actually removes it.
+ */
+export async function reconcileStorageInventory({
+  prefix = '',
+  bucket = STORAGE_CONFIG.bucket,
+  client: injectedClient = s3Client,
+} = {}) {
+  const db = getDatabase();
+  const command = new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix });
+  const response = await injectedClient.send(command);
+  const objects = response.Contents || [];
+
+  const orphans = [];
+  for (const object of objects) {
+    const registered = await db.get(
+      `SELECT id FROM storage_upload_sessions
+       WHERE bucket = ? AND object_key = ? AND status IN ('completed', 'quarantined')`,
+      [bucket, object.Key]
+    );
+    if (registered) continue;
+
+    await db.run(
+      `INSERT INTO storage_upload_sessions
+         (upload_id, bucket, object_key, status, bytes, quarantined_at)
+       VALUES ('orphan-reconciliation', ?, ?, 'quarantined', ?, CURRENT_TIMESTAMP)`,
+      [bucket, object.Key, object.Size || 0]
+    );
+    orphans.push({ key: object.Key, bytes: object.Size || 0 });
+  }
+
+  const orphanBytes = await db.get(
+    `SELECT COALESCE(SUM(bytes), 0) AS total FROM storage_upload_sessions WHERE status = 'quarantined'`
+  );
+  storageOrphanBytesGauge.set(Number(orphanBytes?.total || 0));
+
+  return orphans;
+}
+
+/**
+ * Deletes quarantined orphans whose grace period has fully elapsed.
+ */
+export async function purgeQuarantinedOrphans({
+  graceMs = ORPHAN_QUARANTINE_GRACE_MS,
+  client: injectedClient = s3Client,
+} = {}) {
+  const db = getDatabase();
+  const cutoffIso = new Date(Date.now() - graceMs).toISOString();
+  const quarantined = await db.all(
+    `SELECT id, bucket, object_key, bytes FROM storage_upload_sessions
+     WHERE status = 'quarantined' AND quarantined_at < ?`,
+    [cutoffIso]
+  );
+
+  const purged = [];
+  for (const row of quarantined) {
+    await injectedClient.send(
+      new DeleteObjectCommand({ Bucket: row.bucket, Key: row.object_key })
+    );
+    await db.run(
+      `UPDATE storage_upload_sessions SET status = 'purged', purged_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      [row.id]
+    );
+    purged.push(row);
+  }
+
+  const orphanBytes = await db.get(
+    `SELECT COALESCE(SUM(bytes), 0) AS total FROM storage_upload_sessions WHERE status = 'quarantined'`
+  );
+  storageOrphanBytesGauge.set(Number(orphanBytes?.total || 0));
+
+  return purged;
+}
+
+/**
+ * Computes the storage lifecycle metrics the issue asks for and pushes
+ * them into the gauges above so /metrics reflects the current snapshot.
+ */
+export async function getStorageLifecycleMetrics() {
+  const db = getDatabase();
+  const counts = await db.get(
+    `SELECT
+       SUM(CASE WHEN status IN ('aborted', 'checksum_rejected') THEN 1 ELSE 0 END) AS abandoned,
+       SUM(CASE WHEN status IN ('completed', 'aborted', 'checksum_rejected') THEN 1 ELSE 0 END) AS resolved
+     FROM storage_upload_sessions`
+  );
+  const abandoned = Number(counts?.abandoned || 0);
+  const resolved = Number(counts?.resolved || 0);
+  const abandonmentRate = resolved > 0 ? abandoned / resolved : 0;
+  storageSessionAbandonmentRate.set(abandonmentRate);
+
+  const orphanBytes = await db.get(
+    `SELECT COALESCE(SUM(bytes), 0) AS total FROM storage_upload_sessions WHERE status = 'quarantined'`
+  );
+  const orphanByteTotal = Number(orphanBytes?.total || 0);
+  storageOrphanBytesGauge.set(orphanByteTotal);
+
+  return { orphanBytes: orphanByteTotal, sessionAbandonmentRate: abandonmentRate };
 }
 
 /**
