@@ -16,7 +16,7 @@
  *   />
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Activity, Trash2 } from "lucide-react";
 import { useEventStream } from "@/hooks/useEventStream";
 import { ConnectionBadge } from "@/components/ConnectionBadge";
@@ -158,16 +158,40 @@ export function EventsPanel({
   // Auto-scroll to bottom on new events.
   const listRef = useRef<HTMLDivElement | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [visibleEvents, setVisibleEvents] = useState(capped);
+  const [missedCount, setMissedCount] = useState(0);
+  const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+  const frameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+    frameRef.current = requestAnimationFrame(() => {
+      if (!autoScroll && capped.length > visibleEvents.length) setMissedCount((count) => count + (capped.length - visibleEvents.length));
+      setVisibleEvents(capped);
+      frameRef.current = null;
+    });
+    return () => { if (frameRef.current !== null) cancelAnimationFrame(frameRef.current); };
+  }, [capped, autoScroll, visibleEvents.length]);
 
   useEffect(() => {
     if (!autoScroll || !listRef.current) return;
     listRef.current.scrollTop = listRef.current.scrollHeight;
   }, [capped.length, autoScroll]);
 
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    if (!anchor || !listRef.current) return;
+    const node = listRef.current.querySelector<HTMLElement>(`[data-event-id="${CSS.escape(anchor.id)}"]`);
+    if (node) listRef.current.scrollTop = node.offsetTop - anchor.offset;
+  }, [visibleEvents]);
+
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 40;
+    const first = el.querySelector<HTMLElement>("[data-event-id]");
+    if (first) anchorRef.current = { id: first.dataset.eventId || "", offset: first.offsetTop - el.scrollTop };
     setAutoScroll(atBottom);
+    if (atBottom) setMissedCount(0);
   }, []);
 
   return (
@@ -183,6 +207,7 @@ export function EventsPanel({
             </span>
           )}
         </div>
+        <p className="sr-only" role="status" aria-live="polite">{visibleEvents.length} events loaded{missedCount ? `, ${missedCount} new events waiting` : ""}</p>
 
         <div className="flex items-center gap-2">
           <ConnectionBadge
@@ -190,6 +215,7 @@ export function EventsPanel({
             droppedCount={droppedCount}
             onReconnect={reconnect}
           />
+          {!autoScroll && missedCount > 0 && <button type="button" onClick={() => { setAutoScroll(true); setMissedCount(0); if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight; }} className="rounded bg-blue-600 px-2 py-1 text-[10px] text-white">Jump to live ({missedCount})</button>}
           <button
             onClick={clearEvents}
             title="Clear events"
@@ -214,7 +240,7 @@ export function EventsPanel({
               : "No events yet. Waiting for on-chain activity."}
           </p>
         ) : (
-          capped.map((event) => <EventRow key={event.id} event={event} />)
+          visibleEvents.map((event) => <div key={event.id} data-event-id={event.id}><EventRow event={event} /></div>)
         )}
       </div>
     </div>
