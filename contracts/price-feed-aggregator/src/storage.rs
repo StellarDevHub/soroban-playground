@@ -112,3 +112,39 @@ pub fn set_price_bounds(env: &Env, bounds: &PriceBounds) {
         .instance()
         .set(&InstanceKey::PriceBounds, bounds);
 }
+
+pub fn get_mad_k_bps(env: &Env) -> u32 {
+    // Default: 30_000 = 3.0 sigma
+    env.storage()
+        .instance()
+        .get(&InstanceKey::MadKBps)
+        .unwrap_or(30_000)
+}
+
+pub fn set_mad_k_bps(env: &Env, v: u32) {
+    env.storage().instance().set(&InstanceKey::MadKBps, &v);
+}
+
+pub fn get_min_quorum(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&InstanceKey::MinQuorum)
+        .unwrap_or(3)
+}
+
+pub fn set_min_quorum(env: &Env, v: u32) {
+    env.storage().instance().set(&InstanceKey::MinQuorum, &v);
+}
+
+pub fn get_reputation(env: &Env, id: u32) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Reputation(id))
+        .unwrap_or(10_000)
+}
+
+pub fn set_reputation(env: &Env, id: u32, rep: u32) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::Reputation(id), &rep);
+}
