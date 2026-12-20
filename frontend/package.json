@@ -12,7 +12,8 @@
     "test:hooks": "jest src/__tests__/hooks --no-coverage",
     "test:theme": "node ../node_modules/jest/bin/jest.js --runInBand src/__tests__/theme src/__tests__/components/ThemeSwitcher.test.tsx",
     "test:node": "node --experimental-strip-types --test src/__tests__/*/*.node.test.ts",
-    "test:all": "npm test && npm run test:node"
+    "test:all": "npm test && npm run test:node",
+    "bundle:check": "node scripts/check-bundle-budget.mjs"
   },
   "dependencies": {
     "@apollo/client": "^4.1.9",

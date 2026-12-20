@@ -18,7 +18,7 @@
  * in plain ES2018 and avoids any import.
  */
 
-const VERSION = "v1";
+const VERSION = "v2";
 const SHELL_CACHE = `sp-shell-${VERSION}`;
 const RUNTIME_CACHE = `sp-runtime-${VERSION}`;
 const TEMPLATE_CACHE = `sp-templates-${VERSION}`;
@@ -39,6 +39,8 @@ const CACHEABLE_PREFIXES = [
   "/api/docs",
   "/api/workspace",
   "/api/favorites",
+  "/api/compiler",
+  "/compiler",
 ];
 
 /** Tag Background Sync uses; the page drains the outbox on this event. */
