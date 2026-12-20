@@ -14,6 +14,7 @@ import {
 import { rateLimitMiddleware } from '../../middleware/rateLimiter.js';
 import { requireApiKeyScope } from '../../middleware/apiKeyScope.js';
 import { validateRequest } from '../../middleware/validation.js';
+import { idempotency } from '../../middleware/idempotency.js';
 import {
   deployBodyV1,
   deployBatchBodyV1,
@@ -53,6 +54,7 @@ router.post(
     requiredScope: 'contracts:deploy',
   }),
   validateRequest({ body: deployBodyV1 }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res, next) => {
     const {
       wasmPath,
@@ -114,6 +116,7 @@ router.post(
     requiredScope: 'contracts:deploy',
   }),
   validateRequest({ body: deployBatchBodyV1 }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res, next) => {
     const controller = new AbortController();
     req.on('aborted', () => controller.abort());
@@ -146,6 +149,7 @@ router.post(
     requiredScope: 'contracts:deploy',
   }),
   validateRequest({ body: deployBodyV1 }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res) => {
     const {
       wasmPath,

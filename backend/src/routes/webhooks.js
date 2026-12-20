@@ -4,6 +4,7 @@
 import express from 'express';
 import {
   createSubscription,
+  rotateSubscriptionSecret,
   listSubscriptions,
   deleteSubscription,
   enqueueEvent,
@@ -75,6 +76,19 @@ router.post(
       typeof payload === 'string' ? payload : JSON.stringify(payload);
     const valid = verifyInboundSignature(payloadStr, secret, signature);
     res.json({ success: true, valid });
+  })
+);
+
+// POST /api/webhooks/:id/rotate-secret — rotate a subscription's HMAC secret
+router.post(
+  '/:id/rotate-secret',
+  requireTenantContext(),
+  asyncHandler(async (req, res) => {
+    const rotated = await rotateSubscriptionSecret(
+      req.params.id,
+      req.tenant.id
+    );
+    res.json({ success: true, data: rotated });
   })
 );
 
