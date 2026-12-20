@@ -199,15 +199,16 @@ export function initializeTelemetry(cfg: TelemetryConfig): NodeSDK | null {
     console.log(`[telemetry] OTLP gRPC exporter → ${otlpEndpoint}`);
   }
 
-  // Legacy Jaeger Thrift HTTP (backwards-compatible)
-  if (cfg.jaegerEndpoint) {
+  // Legacy Jaeger Thrift HTTP (backwards-compatible, environment-driven)
+  const jaegerEndpoint = cfg.jaegerEndpoint ?? process.env.JAEGER_ENDPOINT ?? '';
+  if (jaegerEndpoint) {
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { JaegerExporter } = require('@opentelemetry/exporter-jaeger');
       spanProcessors.push(
         new BatchSpanProcessor(
           new JaegerExporter({
-            endpoint: cfg.jaegerEndpoint,
+            endpoint: jaegerEndpoint,
             username: process.env.JAEGER_USER,
             password: process.env.JAEGER_PASSWORD,
           })
@@ -219,13 +220,14 @@ export function initializeTelemetry(cfg: TelemetryConfig): NodeSDK | null {
     }
   }
 
-  // Zipkin
-  if (cfg.zipkinEndpoint) {
+  // Zipkin (environment-driven)
+  const zipkinEndpoint = cfg.zipkinEndpoint ?? process.env.ZIPKIN_ENDPOINT ?? '';
+  if (zipkinEndpoint) {
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { ZipkinExporter } = require('@opentelemetry/exporter-zipkin');
       spanProcessors.push(
-        new BatchSpanProcessor(new ZipkinExporter({ url: cfg.zipkinEndpoint }))
+        new BatchSpanProcessor(new ZipkinExporter({ url: zipkinEndpoint }))
       );
     } catch (err: any) {
       // eslint-disable-next-line no-console

@@ -15,6 +15,7 @@ import {
   calculateExponentialBackoffDelay,
 } from './bullmqDlqService.js';
 import config from '../config/index.js';
+import { injectJobTraceContext } from '../utils/tracing.js';
 
 /**
  * Priority tiers for compilation and deployment jobs (#1577).
@@ -366,7 +367,8 @@ export async function addJob(queueName, jobName, data, options = {}) {
   if (!queue) {
     throw new Error(`Queue "${queueName}" not found or not initialized`);
   }
-  return await queue.add(jobName, data, options);
+  const tracedData = injectJobTraceContext(data);
+  return await queue.add(jobName, tracedData, options);
 }
 
 /**
@@ -529,11 +531,22 @@ export async function getQueueMetrics() {
  *   ]
  * }
  */
+function injectFlowTraceContext(node) {
+  if (!node || typeof node !== 'object') return node;
+  return {
+    ...node,
+    data: injectJobTraceContext(node.data),
+    ...(Array.isArray(node.children)
+      ? { children: node.children.map(injectFlowTraceContext) }
+      : {}),
+  };
+}
+
 export async function addFlow(flow) {
   if (!flowProducer) {
     throw new Error('FlowProducer not initialized');
   }
-  return await flowProducer.add(flow);
+  return await flowProducer.add(injectFlowTraceContext(flow));
 }
 
 /**
