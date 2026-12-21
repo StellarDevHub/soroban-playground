@@ -2,56 +2,204 @@
 // SPDX-License-Identifier: MIT
 
 import express from 'express';
-import http from 'http';
-import https from 'https';
-import cors from 'cors';
 import morgan from 'morgan';
-import os from 'os';
 import fs from 'fs';
 import path from 'path';
+import cookieParser from 'cookie-parser';
 import { fileURLToPath } from 'url';
 
+import { initializeTracing } from './tracing.js';
+import { tracePropagationMiddleware } from './telemetry/middleware.js';
 import config from './config/index.js';
-import { corsOptions } from './config/cors.js';
+import { validateEnv } from './config/env.js';
+if (process.env.NODE_ENV !== 'test') {
+  initializeTracing();
+}
+import { createCorsPolicy } from './config/cors.js';
+import {
+  getCachedOrigins,
+  startOriginCacheRefresh,
+  stopOriginCacheRefresh,
+} from './services/corsWhitelistService.js';
+
+import {
+  applyServerTuning,
+  createAlpnServer,
+  attachAcmeHttp01,
+  watchTlsCertificates,
+} from './config/http2Config.js';
+
+import { http2PushMiddleware } from './middleware/http2Push.js';
+import { chaosInjector } from './middleware/chaosInjector.js';
+
 import apiRouter from './routes/api.js';
-import { startCleanupWorker } from './cleanupWorker.js';
+
+import authRoute from './routes/auth.js';
+
+import { startCleanupWorker, stopCleanupWorker } from './cleanupWorker.js';
+
 import { notFoundHandler, errorHandler } from './middleware/errorHandler.js';
-import { setupWebsocketServer } from './websocket.js';
+
+import { setupWebsocketServer, closeWebsocketServer } from './websocket.js';
+
 import { initializeCompileService } from './services/compileService.js';
+
 import adminRoute from './routes/admin.js';
-import metricsRoute, { requestLatency } from './routes/metrics.js';
+
+import metricsRoute, {
+  requestLatency,
+  recordHttpRequest,
+} from './routes/metrics.js';
+
 import oracleRoute from './routes/oracle.js';
+
 import { rateLimitMiddleware } from './middleware/rateLimiter.js';
+
+import { rejectPrototypePollution } from './middleware/validation.js';
+
 import oracleQueueRoute from './routes/oracleQueue.js';
+
 import { oracleWorkerPool } from './services/oracleWorkerPool.js';
+
 import migrationRoute from './routes/migration.js';
+
 import sportsPredictionMarketRoute from './routes/sportsPredictionMarket.js';
+
 import warrantyManagementRoute from './routes/warrantyManagement.js';
+
 import yieldOptimizerRoute from './routes/yieldOptimizer.js';
+
 import reitRoute from './routes/reit.js';
+
 import eventsV1Route from './routes/v1/events.js';
+
 import credentialsRoute from './routes/credentials.js';
+
 import credentialRotationService from './services/credentialRotationService.js';
+
 import redisService from './services/redisService.js';
+
+import cacheInvalidator from './services/cacheInvalidator.js';
+
+import kmsService from './services/kmsService.js';
+
 import { setupGraphQL } from './graphql/index.js';
+
 import {
   initializeDatabase,
   refreshDatabaseConnection,
+  closeDatabase,
 } from './database/connection.js';
+
 import { compressionMiddleware } from './middleware/compressionMiddleware.js';
+
+import applyDdosProtection from './middleware/ddosMitigation.js';
+
+import applySecurityHeaders from './middleware/security.js';
+
 import feeEngineRoute from './routes/feeEngine.js';
+
 import featureFlagsRoute from './routes/featureFlags.js';
+
 import featureFlagService from './services/featureFlagService.js';
+
 import { startMemoryLeakDetector } from './services/memoryLeakDetector.js';
+
 import { contractEventIndexer } from './services/contractEventIndexer.js';
+
+import { kafkaEventConsumer } from './services/kafka/eventConsumer.ts';
+
 import { runStartupMigrations } from './services/migrationService.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import healthService from './services/healthService.js';
+
+import { LedgerSyncService } from './services/ledgerSyncService.js';
+
+import healthRouter, { healthHandler } from './routes/health.js';
+
+import snippetsRoute from './routes/snippets.js';
+
+import deployQueueRoute from './routes/deployQueue.js';
+
+import backupRoute from './routes/backup.js';
+
+import { startBackupScheduler } from './services/backupScheduler.js';
+import { startAuditPartitionWorkerFromEnv } from './database/auditPartitionWorker.js';
+
+import {
+  initializeQueues,
+  queueDashboard,
+  shutdownQueues,
+} from './services/queueService.js';
+
+import backgroundJobsRoute from './routes/backgroundJobs.js';
+
+import predictionMarketRoute from './routes/predictionMarket.js';
+
+import {
+  startWebhookDispatcher,
+  stopWebhookDispatcher,
+} from './services/webhookDispatcher.js';
+
+import webhooksRoute from './routes/webhooks.js';
+
+import corsAdminRoute from './routes/corsAdmin.js';
+
+import serviceRegistryRoute from './routes/serviceRegistry.js';
+
+import batchSubmitterRoute from './routes/batchSubmitter.js';
+
+import { setupSwagger } from './docs/swagger.js';
+
+import { negotiateApiVersion } from './middleware/apiVersioning.js';
+
+import { deprecationHeaders } from './middleware/deprecationHeaders.js';
+
+import queuesRoute from './routes/queues.js';
+
+import rpcRoute from './routes/rpc.js';
+
+import ipfsRoute from './routes/ipfs.js';
+
+import { validateStartupEnv } from './config/envSchema.js';
+import {
+  mountGrpcGateway,
+  shutdownGrpcServer,
+  startGrpcServer,
+} from './grpc/index.js';
+import { attachGracefulShutdown } from './cluster/clusterWorker.js';
+
+const _filename = fileURLToPath(import.meta.url);
+const _dirname = path.dirname(_filename);
+
+if (process.env.NODE_ENV !== 'test') {
+  try {
+    validateEnv();
+  } catch (err) {
+    console.error('Environment validation failed:');
+    if (err && err.errors) {
+      for (const [key, validationError] of Object.entries(err.errors)) {
+        console.error(
+          `  - ${key}: ${validationError.message || validationError}`
+        );
+      }
+    } else {
+      console.error(err.message);
+    }
+    process.exit(1);
+  }
+  // Run Zod-based strict schema validation on startup (#1578)
+  validateStartupEnv({ strict: false, logger: console });
+}
 
 const app = express();
+app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal', '10.0.0.0/8']);
+let server;
+let grpcServer;
+let grpcGateway;
+let websocketRedisClient = null;
 
-// TLS/SSL Hardening configuration
+// TLS/SSL Hardening configuration — HTTP/2 ALPN prefers h2, falls back to 1.1.
 const httpsOptions = {
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.3',
@@ -66,7 +214,7 @@ const httpsOptions = {
     'ECDHE-ECDSA-CHACHA20-POLY1305',
     'ECDHE-RSA-CHACHA20-POLY1305',
     'DHE-RSA-AES256-GCM-SHA384',
-    'DHE-RSA-AES128-GCM-SHA256'
+    'DHE-RSA-AES128-GCM-SHA256',
   ].join(':'),
   honorCipherOrder: true,
   ecdhCurve: 'X25519:P-256:P-384',
@@ -79,47 +227,72 @@ try {
     httpsOptions.key = fs.readFileSync(process.env.SSL_KEY_PATH);
     httpsOptions.cert = fs.readFileSync(process.env.SSL_CERT_PATH);
     hasCertificates = true;
-  } else if (fs.existsSync(path.join(__dirname, 'cert.pem')) && fs.existsSync(path.join(__dirname, 'key.pem'))) {
-    httpsOptions.key = fs.readFileSync(path.join(__dirname, 'key.pem'));
-    httpsOptions.cert = fs.readFileSync(path.join(__dirname, 'cert.pem'));
+  } else if (
+    fs.existsSync(path.join(_dirname, 'cert.pem')) &&
+    fs.existsSync(path.join(_dirname, 'key.pem'))
+  ) {
+    httpsOptions.key = fs.readFileSync(path.join(_dirname, 'key.pem'));
+    httpsOptions.cert = fs.readFileSync(path.join(_dirname, 'cert.pem'));
     hasCertificates = true;
   }
 } catch (err) {
-  console.warn('Could not load SSL certificates:', err.message);
+  console.warn(
+    '[SSL] Could not load certificates, falling back to HTTP:',
+    err.message
+  );
 }
 
-// Fallback to HTTP if no certs are provided, otherwise use HTTPS
-const server = hasCertificates ? https.createServer(httpsOptions, app) : http.createServer(app);
+// Let's Encrypt HTTP-01 challenges must be reachable before HSTS/rate limits.
+export const acmeChallengeStore = attachAcmeHttp01(app);
+
+// Fallback to HTTP/1.1 if no certs are provided, otherwise HTTP/2 + TLS 1.3 via ALPN.
+server = createAlpnServer(app, hasCertificates ? httpsOptions : null);
+applyServerTuning(server);
+attachGracefulShutdown(server, {
+  drainTimeout: 15_000,
+  onShutdown: () => shutdown('CLUSTER_SHUTDOWN'),
+});
+let stopCertificateWatch = () => {};
+if (hasCertificates) {
+  stopCertificateWatch = watchTlsCertificates(server, {
+    keyPath: process.env.SSL_KEY_PATH || path.join(_dirname, 'key.pem'),
+    certPath: process.env.SSL_CERT_PATH || path.join(_dirname, 'cert.pem'),
+    intervalMs: Number(process.env.TLS_RELOAD_INTERVAL_MS) || 60_000,
+  });
+}
 const PORT = process.env.PORT || 5000;
 
-// Load package.json for version info
-let packageJson = {};
-try {
-  packageJson = JSON.parse(
-    fs.readFileSync(path.join(__dirname, '../../package.json'), 'utf8')
-  );
-} catch {
-  try {
-    packageJson = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '../package.json'), 'utf8')
-    );
-  } catch {
-    packageJson = { version: 'unknown', name: 'soroban-playground-backend' };
-  }
-}
-
 // Basic middleware
+applyDdosProtection(app);
+applySecurityHeaders(app);
+// Redis-backed global token bucket, applied once before any route. Route
+// limits for compile/deploy/invoke use separate buckets (scoped by name).
+app.use(rateLimitMiddleware('global'));
 app.use(morgan('combined'));
-app.use(cors(corsOptions));
+// CORS: env allowlist + FRONTEND_URL + the live DB whitelist. Untrusted
+// Origins are rejected before they reach any route.
+const corsPolicy = createCorsPolicy(process.env, getCachedOrigins);
+for (const warning of corsPolicy.warnings) console.warn(`[CORS] ${warning}`);
+app.use(corsPolicy.enforceOriginIsolation);
+app.use(corsPolicy.corsMiddleware);
 app.use(express.json({ limit: '5mb' }));
+// Reject __proto__/constructor/prototype keys before any handler or
+// transformer copies request data into objects.
+app.use(rejectPrototypePollution);
+app.use(cookieParser());
 app.use(compressionMiddleware);
+app.use(http2PushMiddleware);
 
-// Strict Transport Security (HSTS) headers
-// max-age=63072000 is 2 years, required for Qualys SSL Labs A+ and HSTS preload list
-app.use((req, res, next) => {
-  res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
-  next();
-});
+// Header-driven fault injection for resilience testing; no-op unless
+// CHAOS_ENABLED=true outside production (Issue #1770).
+app.use(chaosInjector);
+
+// [BE-10] W3C Trace Context propagation — extracts `traceparent` / `tracestate`
+// from incoming requests and exposes the resolved trace ID as `X-Trace-Id` on
+// every response. The global W3CTraceContextPropagator registered by
+// telemetry/tracer.ts handles the OTel-level propagation; this middleware
+// surfaces the trace ID at the HTTP layer.
+app.use(tracePropagationMiddleware());
 
 // Latency tracking middleware
 app.use((req, res, next) => {
@@ -128,202 +301,167 @@ app.use((req, res, next) => {
     const diff = process.hrtime(start);
     const time = diff[0] + diff[1] / 1e9;
     try {
+      const route = req.route ? req.route.path : req.path;
       requestLatency.observe(
         {
           method: req.method,
-          route: req.route ? req.route.path : req.path,
+          route,
           status: res.statusCode,
         },
         time
       );
+      recordHttpRequest(req.method, route, res.statusCode);
     } catch {
-      // metrics are best-effort
+      // Metrics are best-effort
     }
   });
   next();
 });
 
-// Rate limiting
-// app.use(rateLimitMiddleware('global'));
-
 // Routes
+app.use('/snippets', snippetsRoute);
 app.use('/api', apiRouter);
-app.use('/api/oracle', oracleQueueRoute);
+app.use('/api/auth', authRoute);
 app.use('/api/admin', adminRoute);
-app.use('/api/migrations', migrationRoute);
-app.use('/api/sports-markets', sportsPredictionMarketRoute);
-app.use('/api/warranty', warrantyManagementRoute);
+app.use('/api/oracle', oracleRoute);
+app.use('/api/oracle-queue', oracleQueueRoute);
+app.use('/api/migration', migrationRoute);
+app.use('/api/sports-prediction-market', sportsPredictionMarketRoute);
+app.use('/api/warranty-management', warrantyManagementRoute);
 app.use('/api/yield-optimizer', yieldOptimizerRoute);
 app.use('/api/reit', reitRoute);
+app.use('/api/v1', eventsV1Route);
+app.use('/api/credentials', credentialsRoute);
 app.use('/api/fee-engine', feeEngineRoute);
 app.use('/api/feature-flags', featureFlagsRoute);
-app.use('/api/v1/events', eventsV1Route);
-app.use('/api/credentials', credentialsRoute);
+app.use('/api/health', healthRouter);
+app.use('/api/deploy-queue', deployQueueRoute);
+app.use('/api/backup', backupRoute);
+app.use('/api/background-jobs', backgroundJobsRoute);
+app.use('/api/prediction-market', predictionMarketRoute);
+app.use('/api/webhooks', webhooksRoute);
+app.use('/api/cors-admin', corsAdminRoute);
+app.use('/api/service-registry', serviceRegistryRoute);
+app.use('/api/batch-submitter', batchSubmitterRoute);
+app.use('/api/queues', queuesRoute);
+app.use('/api/rpc', rpcRoute);
+app.use('/api/ipfs', ipfsRoute);
 app.use('/metrics', metricsRoute);
 
-// GraphQL Endpoint
-setupGraphQL(app);
-
-// ─── Health Check Helpers ──────────────────────────────────────────────────────
-
-function getCpuUsage() {
-  return os.cpus().map((cpu, index) => {
-    const total = Object.values(cpu.times).reduce((a, b) => a + b, 0);
-    const idle = cpu.times.idle;
-    return {
-      core: index,
-      model: cpu.model,
-      speedMHz: cpu.speed,
-      usedPercent: total > 0 ? +((1 - idle / total) * 100).toFixed(1) : 0,
-    };
-  });
+const grpcEnabled = process.env.GRPC_ENABLED !== 'false';
+if (grpcEnabled) {
+  grpcGateway = mountGrpcGateway(app);
 }
 
-function getMemoryInfo() {
-  const totalBytes = os.totalmem();
-  const freeBytes = os.freemem();
-  const usedBytes = totalBytes - freeBytes;
-  const toMB = (b) => +(b / 1024 / 1024).toFixed(2);
-  return {
-    totalMB: toMB(totalBytes),
-    freeMB: toMB(freeBytes),
-    usedMB: toMB(usedBytes),
-    usedPercent: +((usedBytes / totalBytes) * 100).toFixed(1),
-  };
-}
+app.use(negotiateApiVersion);
+app.use(deprecationHeaders);
 
-function getUptimeInfo() {
-  const formatSeconds = (s) => {
-    const d = Math.floor(s / 86400);
-    const h = Math.floor((s % 86400) / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const sec = Math.floor(s % 60);
-    return [d && `${d}d`, h && `${h}h`, m && `${m}m`, `${sec}s`]
-      .filter(Boolean)
-      .join(' ');
-  };
-  return {
-    processSec: Math.floor(process.uptime()),
-    processHuman: formatSeconds(process.uptime()),
-    systemSec: Math.floor(os.uptime()),
-    systemHuman: formatSeconds(os.uptime()),
-  };
-}
+setupSwagger(app);
 
-function getRuntimeInfo() {
-  return {
-    node: process.version,
-    platform: process.platform,
-    arch: process.arch,
-    pid: process.pid,
-  };
-}
-
-// ─── Health Check Endpoint ────────────────────────────────────────────────────
-app.get('/', (_req, res) => {
-  res.status(200).send('Soroban Playground Backend API is running.');
-});
-
-app.get('/api/health', (_req, res) => {
-  try {
-    const memory = getMemoryInfo();
-    const status = memory.usedPercent > 95 ? 'degraded' : 'ok';
-    const payload = {
-      status,
-      version: packageJson.version ?? 'unknown',
-      service: packageJson.name ?? 'soroban-playground-backend',
-      timestamp: new Date().toISOString(),
-      uptime: getUptimeInfo(),
-      cpu: getCpuUsage(),
-      memory,
-      runtime: getRuntimeInfo(),
-    };
-    return res.status(200).json({ success: true, data: payload });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      data: {
-        status: 'error',
-        version: packageJson.version ?? 'unknown',
-        timestamp: new Date().toISOString(),
-        error: err.message,
-      },
-    });
-  }
-});
-
-// Error handlers (must be after routes)
+// 404 + error handlers
 app.use(notFoundHandler);
 app.use(errorHandler);
 
-// Wires runtime secret rotation onto the live DB/Redis connections. Opt-in: only
-// active when a rotation source or encryption key is configured, so default
-// behaviour is unchanged.
-function setupCredentialRotation() {
-  const { intervalMs, graceMs, sourceFile, encryptionKey } =
-    config.credentialRotation;
-  if (!sourceFile && !encryptionKey && !intervalMs) return;
+let auditPartitionWorker = { stop: async () => {} };
 
-  credentialRotationService.configure({
-    encryptionKey,
-    sourceFile,
-    intervalMs,
-    graceMs,
-    initial: {
-      DATABASE_URL: process.env.DATABASE_URL,
-      REDIS_URL: process.env.REDIS_URL,
-    },
-  });
-
-  credentialRotationService.onRotate('REDIS_URL', (url) =>
-    redisService.rotateConnection(url)
-  );
-  credentialRotationService.onRotate('DATABASE_URL', (value) =>
-    refreshDatabaseConnection({
-      filename: value.replace(/^sqlite:\/\//, ''),
-      graceMs,
-    })
-  );
-
-  credentialRotationService.start();
+async function start() {
+  try {
+    await initializeDatabase();
+    await runStartupMigrations();
+    await initializeQueues();
+    await initializeCompileService();
+    await oracleWorkerPool.start();
+    await contractEventIndexer.start();
+    if (process.env.KAFKA_ENABLED === 'true') {
+      await kafkaEventConsumer.start();
+    }
+    await LedgerSyncService.start();
+    await credentialRotationService.start();
+    await featureFlagService.initialize();
+    await kmsService.initialize();
+    await redisService.connect();
+    await cacheInvalidator.start();
+    startOriginCacheRefresh();
+    startCleanupWorker();
+    startMemoryLeakDetector();
+    startBackupScheduler();
+    auditPartitionWorker = startAuditPartitionWorkerFromEnv();
+    startWebhookDispatcher();
+    setupWebsocketServer(server);
+    if (grpcEnabled) {
+      const host = process.env.GRPC_HOST || '127.0.0.1';
+      const tls = process.env.GRPC_TLS === 'true';
+      const normalizedHost = host.toLowerCase();
+      const isLoopback =
+        normalizedHost === 'localhost' ||
+        normalizedHost === '::1' ||
+        normalizedHost.startsWith('127.');
+      if (process.env.NODE_ENV === 'production' && !tls && !isLoopback) {
+        throw new Error(
+          'GRPC_TLS must be enabled before exposing gRPC beyond loopback'
+        );
+      }
+      if (tls && (!httpsOptions.key || !httpsOptions.cert)) {
+        throw new Error(
+          'GRPC_TLS requires SSL_KEY_PATH and SSL_CERT_PATH certificates'
+        );
+      }
+      grpcServer = await startGrpcServer(new Map(), new Map(), {
+        host,
+        port: Number(process.env.GRPC_PORT || 50051),
+        tls,
+        certChain: tls ? Buffer.from(httpsOptions.cert) : undefined,
+        privateKey: tls ? Buffer.from(httpsOptions.key) : undefined,
+      });
+    }
+    server.listen(PORT, () => {
+      console.log(`Server listening on port ${PORT}`);
+    });
+  } catch (err) {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  }
 }
 
-// WebSocket + compile service + database init
-initializeDatabase()
-  .then(async () => {
-    setupWebsocketServer(server);
-    initializeCompileService().catch(console.error);
-    oracleWorkerPool.start();
-    startCleanupWorker();
-    featureFlagService.initSubscriber();
-    setupCredentialRotation();
-    startMemoryLeakDetector();
-
-    if (config.indexer.contractIds.length > 0) {
-      contractEventIndexer.start().catch(console.error);
-    }
-
-    // Apply pending database migrations before accepting requests so the
-    // schema is always consistent when the server begins listening.
-    await runStartupMigrations().catch((err) =>
-      console.error('Startup migrations failed:', err.message)
-    );
-
-    // Start listening
-    server.listen(PORT, () => {
-      const protocol = hasCertificates ? 'https' : 'http';
-      console.log(`✅  Backend server running on ${protocol}://localhost:${PORT}`);
+async function shutdown(signal) {
+  console.log(`Received ${signal}, shutting down...`);
+  try {
+    await new Promise((resolve) => {
+      server.close(() => {
+        console.log('Server stopped accepting connections.');
+        resolve();
+      });
     });
-  })
-  .catch((err) => {
-    console.error('CRITICAL: Database initialization failed:', err);
+    stopCertificateWatch();
+    stopOriginCacheRefresh();
+    stopCleanupWorker();
+    stopWebhookDispatcher();
+    await auditPartitionWorker.stop();
+    await closeWebsocketServer();
+    grpcGateway?.close();
+    if (grpcServer) await shutdownGrpcServer(grpcServer);
+    await oracleWorkerPool.stop();
+    await contractEventIndexer.stop();
+    await kafkaEventConsumer.stop();
+    await LedgerSyncService.stop();
+    await credentialRotationService.stop();
+    await cacheInvalidator.stop();
+    await shutdownQueues();
+    await closeDatabase();
+    console.log('Server closed.');
+    process.exit(0);
+  } catch (err) {
+    console.error('Error during shutdown:', err);
     process.exit(1);
-  });
+  }
+}
 
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  console.log('Shutting down gracefully...');
-  server.close(() => process.exit(0));
-});
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
+export { app, server, start, shutdown };
 export default app;
+
+if (process.env.NODE_ENV !== 'test' || process.env.LISTEN_IN_TEST === 'true') {
+  start();
+}

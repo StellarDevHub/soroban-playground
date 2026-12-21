@@ -1,44 +1,121 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/*
+ * Soroban Playground — dynamic theme engine.
+ *
+ * Design tokens are HSL channel triples (`h s% l%`) so a single value can be
+ * used opaque (`hsl(var(--background))`) or with any alpha channel
+ * (`hsl(var(--panel-border) / 0.16)`).
+ *
+ * The values here mirror `src/lib/theme/tokens.ts`; `src/__tests__/theme/tokens.test.ts`
+ * fails if the two ever drift, and `src/__tests__/theme/contrast.test.ts` proves
+ * every text/highlight pair reaches WCAG AAA.
+ *
+ * The dark palette is the historical (and default) look. `[data-theme="light"]`
+ * adds a light palette and inverts the Tailwind `slate`/`teal`/`orange` scales
+ * plus `white`/`black` so existing utility classes flip with the theme.
+ */
+
+/* ---------- Default + dark theme ---------- */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --background: 217 59% 8%;
+  --foreground: 214 52% 94%;
+  --accent: 172 66% 50%;
+  --accent-strong: 25 95% 53%;
+  --panel: 217 59% 8%;
+  --panel-border: 220 30% 60%;
+  --grid: 220 30% 60%;
+
+  /* Code highlight tokens (Monaco + any <code> surface). */
+  --code-background: 220 45% 7%;
+  --code-foreground: 210 40% 96%;
+  --code-keyword: 268 85% 78%;
+  --code-string: 152 65% 68%;
+  --code-number: 30 95% 72%;
+  --code-comment: 215 22% 66%;
+  --code-function: 190 80% 72%;
+  --code-type: 45 90% 70%;
+  --code-operator: 210 25% 85%;
 }
+
+/* ---------- Light theme ---------- */
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --background: 210 40% 98%;
+  --foreground: 222 47% 11%;
+  --accent: 172 80% 25%;
+  --accent-strong: 25 92% 36%;
+  --panel: 0 0% 100%;
+  --panel-border: 222 25% 45%;
+  --grid: 222 25% 45%;
+
+  --code-background: 210 30% 96%;
+  --code-foreground: 222 47% 11%;
+  --code-keyword: 268 60% 35%;
+  --code-string: 152 75% 20%;
+  --code-number: 20 85% 30%;
+  --code-comment: 215 28% 32%;
+  --code-function: 200 95% 24%;
+  --code-type: 34 90% 25%;
+  --code-operator: 222 30% 25%;
+
+  /* Invert the neutral scale so `bg-slate-950`, `text-slate-400`, … flip. */
+  --color-slate-950: oklch(0.984 0.003 247.858);
+  --color-slate-900: oklch(0.968 0.007 247.896);
+  --color-slate-800: oklch(0.929 0.013 255.508);
+  --color-slate-700: oklch(0.869 0.022 252.894);
+  --color-slate-600: oklch(0.704 0.04 256.788);
+  --color-slate-500: oklch(0.554 0.046 257.417);
+  --color-slate-400: oklch(0.446 0.043 257.281);
+  --color-slate-300: oklch(0.372 0.044 257.287);
+  --color-slate-200: oklch(0.279 0.041 260.031);
+  --color-slate-100: oklch(0.208 0.042 265.755);
+  --color-slate-50: oklch(0.129 0.042 264.695);
+
+  /* Brand accents: keep the hue, move to the readable end of the ramp. */
+  --color-teal-950: oklch(0.984 0.014 180.72);
+  --color-teal-900: oklch(0.953 0.051 180.801);
+  --color-teal-800: oklch(0.91 0.096 180.426);
+  --color-teal-700: oklch(0.855 0.138 181.071);
+  --color-teal-600: oklch(0.777 0.152 181.912);
+  --color-teal-500: oklch(0.704 0.14 182.503);
+  --color-teal-400: oklch(0.6 0.118 184.704);
+  --color-teal-300: oklch(0.511 0.096 186.391);
+  --color-teal-200: oklch(0.437 0.078 188.216);
+  --color-teal-100: oklch(0.386 0.063 188.416);
+  --color-teal-50: oklch(0.277 0.046 192.524);
+
+  --color-orange-950: oklch(0.98 0.016 73.684);
+  --color-orange-900: oklch(0.954 0.038 75.164);
+  --color-orange-800: oklch(0.901 0.076 70.697);
+  --color-orange-700: oklch(0.837 0.128 66.29);
+  --color-orange-600: oklch(0.75 0.183 55.934);
+  --color-orange-500: oklch(0.705 0.213 47.604);
+  --color-orange-400: oklch(0.646 0.222 41.116);
+  --color-orange-300: oklch(0.553 0.195 38.402);
+  --color-orange-200: oklch(0.47 0.157 37.304);
+  --color-orange-100: oklch(0.408 0.123 38.172);
+  --color-orange-50: oklch(0.266 0.079 36.259);
+
+  /* `bg-white/5` overlays and `text-white` headings are dark-on-light here. */
+  --color-white: oklch(0.208 0.042 265.755);
+  --color-black: oklch(0.984 0.003 247.858);
+}
+
+/* ---------- Tailwind theme bridge ---------- */
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
-}
-@import "tailwindcss";
-
-:root {
-  --background: #08111f;
-  --foreground: #e6edf7;
-  --panel: rgba(7, 17, 31, 0.82);
-  --panel-border: rgba(120, 140, 180, 0.16);
-  --accent: #2dd4bf;
-  --accent-strong: #f97316;
-  --grid: rgba(120, 140, 180, 0.08);
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-panel: hsl(var(--panel));
+  --color-accent: hsl(var(--accent));
+  --color-accent-strong: hsl(var(--accent-strong));
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
@@ -49,16 +126,32 @@ body {
 
 html {
   background:
-    radial-gradient(circle at top left, rgba(45, 212, 191, 0.14), transparent 30%),
-    radial-gradient(circle at top right, rgba(249, 115, 22, 0.18), transparent 24%),
-    linear-gradient(180deg, #08111f 0%, #0c1728 48%, #09111d 100%);
+    radial-gradient(
+      circle at top left,
+      hsl(var(--accent) / 0.14),
+      transparent 30%
+    ),
+    radial-gradient(
+      circle at top right,
+      hsl(var(--accent-strong) / 0.18),
+      transparent 24%
+    ),
+    linear-gradient(
+      180deg,
+      hsl(var(--background)) 0%,
+      hsl(var(--background)) 48%,
+      hsl(var(--background)) 100%
+    );
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
   font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
   min-height: 100vh;
+  transition:
+    background-color 200ms ease,
+    color 200ms ease;
 }
 
 body::before {
@@ -67,8 +160,8 @@ body::before {
   inset: 0;
   pointer-events: none;
   background-image:
-    linear-gradient(var(--grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    linear-gradient(hsl(var(--grid) / 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, hsl(var(--grid) / 0.08) 1px, transparent 1px);
   background-size: 32px 32px;
   mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.38), transparent 92%);
 }
@@ -77,3 +170,323 @@ a {
   color: inherit;
   text-decoration: none;
 }
+
+/* ---------- Code surfaces (tokens shared with the Monaco theme) ---------- */
+
+.code-surface {
+  background: hsl(var(--code-background));
+  color: hsl(var(--code-foreground));
+}
+
+.code-keyword {
+  color: hsl(var(--code-keyword));
+}
+
+.code-string {
+  color: hsl(var(--code-string));
+}
+
+.code-number {
+  color: hsl(var(--code-number));
+}
+
+.code-comment {
+  color: hsl(var(--code-comment));
+}
+
+.code-function {
+  color: hsl(var(--code-function));
+}
+
+.code-type {
+  color: hsl(var(--code-type));
+}
+
+.code-operator {
+  color: hsl(var(--code-operator));
+}
+
+@keyframes balance-flash-up {
+  from {
+    color: #6ee7b7;
+    background-color: rgba(16, 185, 129, 0.2);
+  }
+  to {
+    color: inherit;
+    background-color: transparent;
+  }
+}
+
+@keyframes balance-flash-down {
+  from {
+    color: #fda4af;
+    background-color: rgba(244, 63, 94, 0.2);
+  }
+  to {
+    color: inherit;
+    background-color: transparent;
+  }
+}
+
+.balance-delta-up {
+  animation: balance-flash-up 900ms ease-out;
+}
+
+.balance-delta-down {
+  animation: balance-flash-down 900ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body {
+    transition: none;
+  }
+  .balance-delta-up,
+  .balance-delta-down {
+    animation: none;
+  }
+}
+
+/* Keyboard navigation stays visible across utility styles and both themes. */
+:where(
+  a,
+  button,
+  input,
+  select,
+  textarea,
+  summary,
+  [tabindex],
+  [contenteditable="true"]
+):focus-visible {
+  outline: 3px solid hsl(var(--foreground)) !important;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px hsl(var(--background));
+}
+.skip-navigation {
+  position: fixed;
+  top: 0;
+  left: 1rem;
+  z-index: 10000;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding: 1rem;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  transform: translateY(-150%);
+}
+.skip-navigation:focus-within {
+  transform: translateY(0);
+}
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 3px solid Highlight !important;
+  }
+}
+
+/* Muted labels need the same readable contrast as body text on panel surfaces. */
+:root {
+  --readable-muted: #a3afc2;
+}
+[data-theme="light"] {
+  --readable-muted: #475569;
+}
+.text-slate-500,
+.text-slate-600 {
+  color: var(--readable-muted);
+}
+[data-theme="dark"] .text-gray-500,
+:root:not([data-theme="light"]) .text-gray-500 {
+  color: #9ca3af;
+}
+/* Gray is used alongside slate throughout legacy panels; invert both neutral ramps. */
+[data-theme="light"] {
+  --color-gray-950: #f9fafb;
+  --color-gray-900: #f3f4f6;
+  --color-gray-800: #e5e7eb;
+  --color-gray-700: #d1d5db;
+  --color-gray-600: #9ca3af;
+  --color-gray-500: #475569;
+  --color-gray-400: #4b5563;
+  --color-gray-300: #374151;
+  --color-gray-200: #1f2937;
+  --color-gray-100: #111827;
+  --color-gray-50: #030712;
+}
+/* Filled buttons keep a readable, theme-independent foreground. */
+:is(button, a).bg-cyan-600 {
+  background-color: #0e7490;
+  color: #fff;
+}
+:is(button, a).bg-cyan-600:hover {
+  background-color: #155e75;
+}
+:is(button, a).bg-emerald-600 {
+  background-color: #047857;
+  color: #fff;
+}
+:is(button, a).bg-emerald-600:hover {
+  background-color: #065f46;
+}
+:is(button, a).bg-green-600 {
+  background-color: #15803d;
+  color: #fff;
+}
+:is(button, a).bg-green-600:hover {
+  background-color: #166534;
+}
+:is(button, a).bg-amber-600 {
+  background-color: #b45309;
+  color: #fff;
+}
+:is(button, a).bg-amber-600:hover {
+  background-color: #92400e;
+}
+:is(button, a).bg-orange-600 {
+  background-color: #c2410c;
+  color: #fff;
+}
+:is(button, a).bg-orange-600:hover {
+  background-color: #9a3412;
+}
+:is(button, a).bg-red-500 {
+  background-color: #b91c1c;
+  color: #fff;
+}
+:is(button, a).bg-red-500:hover {
+  background-color: #991b1b;
+}
+:is(button, a).bg-violet-500 {
+  background-color: #6d28d9;
+  color: #fff;
+}
+:is(button, a).bg-violet-500:hover {
+  background-color: #5b21b6;
+}
+:is(button, a).bg-emerald-500 {
+  background-color: #047857;
+  color: #fff;
+}
+:is(button, a).bg-emerald-500:hover {
+  background-color: #065f46;
+}
+:is(button, a).bg-blue-600 {
+  background-color: #1d4ed8;
+  color: #fff;
+}
+:is(button, a).bg-blue-600:hover {
+  background-color: #1e40af;
+}
+
+:is(button, a).bg-\[\#0070FF\] {
+  background-color: #005dcc;
+  color: #fff;
+}
+:is(button, a).bg-\[\#D946EF\] {
+  background-color: #a21caf;
+  color: #fff;
+}
+.text-\[\#D946EF\] {
+  color: #f0abfc;
+}
+
+/* Low-emphasis timestamps remain readable; opacity must not erase small labels. */
+.text-\[10px\].opacity-70,
+.text-\[11px\].opacity-70 {
+  opacity: 1;
+}
+:is(button, a).bg-gray-700.text-gray-400 {
+  color: #f3f4f6;
+}
+:is(button, a).bg-gray-700.text-gray-400:hover {
+  background-color: #374151;
+}
+
+:root:not([data-theme="light"]) .bg-gray-100.text-gray-500 {
+  color: #475569;
+}
+[data-theme="light"] .bg-white .text-gray-500,
+[data-theme="light"] .bg-gray-100.text-gray-500 {
+  color: #cbd5e1;
+}
+
+[data-theme="light"] .template-library .text-gray-500 {
+  color: #cbd5e1;
+}
+
+[data-theme="light"] .bg-emerald-500\/10.text-emerald-300 {
+  color: #065f46;
+}
+
+/* Template surfaces deliberately remain light in the default palette. */
+:root:not([data-theme="light"]) .template-library .text-gray-500 {
+  color: #475569;
+}
+/* An opaque status badge maintains contrast on both light and dark pages. */
+.bg-emerald-500\/10.text-emerald-300 {
+  background-color: #d1fae5;
+  color: #065f46;
+}
+
+[data-theme="light"] .asset-balance-errors {
+  color: #92400e;
+}
+
+/* Monaco Test Runner Gutter Badges & Coverage Highlights */
+.monaco-test-pass-gutter {
+  background-color: #22c55e;
+  border-radius: 9999px;
+  width: 8px !important;
+  height: 8px !important;
+  margin-left: 6px;
+  margin-top: 5px;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.6);
+}
+
+.monaco-test-fail-gutter {
+  background-color: #ef4444;
+  border-radius: 9999px;
+  width: 8px !important;
+  height: 8px !important;
+  margin-left: 6px;
+  margin-top: 5px;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.6);
+}
+
+.monaco-test-ignored-gutter {
+  background-color: #eab308;
+  border-radius: 9999px;
+  width: 8px !important;
+  height: 8px !important;
+  margin-left: 6px;
+  margin-top: 5px;
+  box-shadow: 0 0 6px rgba(234, 179, 8, 0.6);
+}
+
+.monaco-test-pass-gutter-badge {
+  border-left: 3px solid #22c55e;
+}
+
+.monaco-test-fail-gutter-badge {
+  border-left: 3px solid #ef4444;
+}
+
+.monaco-test-ignored-gutter-badge {
+  border-left: 3px solid #eab308;
+}
+
+.monaco-coverage-line-covered {
+  background-color: rgba(34, 197, 94, 0.12) !important;
+}
+
+.monaco-coverage-line-uncovered {
+  background-color: rgba(239, 68, 68, 0.14) !important;
+}
+
+.monaco-coverage-gutter-covered {
+  border-left: 3px solid #22c55e !important;
+}
+
+.monaco-coverage-gutter-uncovered {
+  border-left: 3px solid #ef4444 !important;
+}
+

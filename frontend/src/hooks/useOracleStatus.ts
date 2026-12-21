@@ -9,6 +9,65 @@ export type OracleNode = {
   lastProofAt: number | null;
 };
 
+export type OracleHealthStatus = "active" | "delayed" | "stale" | "down";
+
+export interface OraclePricePoint {
+  timestamp: number;
+  oraclePrice: number;
+  spotPrice: number;
+  deviationPct: number;
+}
+
+export interface OracleFeedData {
+  id: string;
+  name: string;
+  asset: string;
+  oraclePrice: number;
+  spotPrice: number;
+  lastUpdatedAt: number;
+  status?: OracleHealthStatus;
+  history?: OraclePricePoint[];
+}
+
+export const ORACLE_THRESHOLDS = {
+  ACTIVE_MAX_SEC: 60,
+  STALE_MIN_SEC: 300,
+  DOWN_MIN_SEC: 1800,
+} as const;
+
+export function getOracleHealthStatus(
+  lastUpdatedAt: number | null | undefined,
+  now: number = Date.now(),
+): OracleHealthStatus {
+  if (!lastUpdatedAt) return "down";
+  const diffSec = Math.max(0, (now - lastUpdatedAt) / 1000);
+  if (diffSec < 60) return "active";
+  if (diffSec <= 300) return "delayed";
+  if (diffSec <= 1800) return "stale";
+  return "down";
+}
+
+export function calculatePriceDeviation(
+  oraclePrice: number,
+  spotPrice: number,
+): {
+  deviationPct: number;
+  deviationBps: number;
+  isDeviated: boolean;
+} {
+  if (!spotPrice || spotPrice <= 0) {
+    return { deviationPct: 0, deviationBps: 0, isDeviated: false };
+  }
+  const diff = oraclePrice - spotPrice;
+  const pct = (diff / spotPrice) * 100;
+  const bps = Math.round(pct * 100);
+  return {
+    deviationPct: Number(pct.toFixed(3)),
+    deviationBps: bps,
+    isDeviated: Math.abs(pct) >= 1.0,
+  };
+}
+
 export type OracleVote = {
   nodeId: string;
   ok: boolean;
@@ -23,7 +82,10 @@ export type OracleProof = {
   status: "voting" | "submitted" | "no_quorum" | "failed";
   submittedAt: number;
   votes: OracleVote[];
-  consensus: { totalVotes: number; results: Array<{ vote: unknown; count: number }> } | null;
+  consensus: {
+    totalVotes: number;
+    results: Array<{ vote: unknown; count: number }>;
+  } | null;
   leader: string | null;
   result: unknown;
   error: string | null;
@@ -35,7 +97,10 @@ export type OracleEvent = {
   proofId?: string;
   nodeId?: string;
   vote?: unknown;
-  tally?: { totalVotes: number; results: Array<{ vote: unknown; count: number }> };
+  tally?: {
+    totalVotes: number;
+    results: Array<{ vote: unknown; count: number }>;
+  };
   threshold?: number;
   submission?: unknown;
   error?: string;
@@ -55,11 +120,16 @@ interface UseOracleStatusApi {
   health: Record<string, unknown> | null;
   loading: boolean;
   error: string | null;
-  submitProof: (payload: unknown, metadata?: Record<string, unknown>) => Promise<OracleProof | null>;
+  submitProof: (
+    payload: unknown,
+    metadata?: Record<string, unknown>,
+  ) => Promise<OracleProof | null>;
   refresh: () => Promise<void>;
 }
 
-export function useOracleStatus(options: UseOracleStatusOptions = {}): UseOracleStatusApi {
+export function useOracleStatus(
+  options: UseOracleStatusOptions = {},
+): UseOracleStatusApi {
   const apiBase = options.apiBase ?? "/api/oracle";
   const pollMs = options.pollMs ?? 5000;
   const maxEvents = options.maxEvents ?? 50;
@@ -111,7 +181,7 @@ export function useOracleStatus(options: UseOracleStatusOptions = {}): UseOracle
         return null;
       }
     },
-    [apiBase]
+    [apiBase],
   );
 
   useEffect(() => {
@@ -162,5 +232,14 @@ export function useOracleStatus(options: UseOracleStatusOptions = {}): UseOracle
     };
   }, [options.wsUrl, maxEvents, refresh]);
 
-  return { nodes, proofs, events, health, loading, error, submitProof, refresh };
+  return {
+    nodes,
+    proofs,
+    events,
+    health,
+    loading,
+    error,
+    submitProof,
+    refresh,
+  };
 }

@@ -50,11 +50,11 @@ let MemoryLeakDetector;
 let startMemoryLeakDetector;
 
 beforeAll(async () => {
-  v8Mock = (await import('v8')).default ?? (await import('v8'));
-  pipelineMock = (await import('stream/promises')).pipeline;
-  alertManagerMock = (await import('../src/utils/alerting.js')).alertManager;
+  v8Mock = require('v8').default ?? require('v8');
+  pipelineMock = require('stream/promises').pipeline;
+  alertManagerMock = require('../src/utils/alerting.js').alertManager;
 
-  const mod = await import('../src/services/memoryLeakDetector.js');
+  const mod = require('../src/services/memoryLeakDetector.js');
   MemoryLeakDetector = mod.default.constructor;
   startMemoryLeakDetector = mod.startMemoryLeakDetector;
 });
@@ -99,7 +99,9 @@ describe('MemoryLeakDetector', () => {
     // 90MB > 85% of 100MB (85MB)
     memorySpy.mockReturnValue({ rss: 90 * 1024 * 1024 });
 
-    const captureSpy = jest.spyOn(detector, '_captureSnapshot').mockResolvedValue();
+    const captureSpy = jest
+      .spyOn(detector, '_captureSnapshot')
+      .mockResolvedValue();
     detector._check();
 
     expect(captureSpy).toHaveBeenCalledTimes(1);
@@ -111,7 +113,9 @@ describe('MemoryLeakDetector', () => {
     // 80MB < 85% of 100MB
     memorySpy.mockReturnValue({ rss: 80 * 1024 * 1024 });
 
-    const captureSpy = jest.spyOn(detector, '_captureSnapshot').mockResolvedValue();
+    const captureSpy = jest
+      .spyOn(detector, '_captureSnapshot')
+      .mockResolvedValue();
     detector._check();
 
     expect(captureSpy).not.toHaveBeenCalled();
@@ -121,7 +125,9 @@ describe('MemoryLeakDetector', () => {
     const detector = makeDetector({ heapDumpIntervalMs: 10000 });
     memorySpy.mockReturnValue({ rss: 90 * 1024 * 1024 });
 
-    const captureSpy = jest.spyOn(detector, '_captureSnapshot').mockResolvedValue();
+    const captureSpy = jest
+      .spyOn(detector, '_captureSnapshot')
+      .mockResolvedValue();
 
     // First check should trigger
     detector._check();

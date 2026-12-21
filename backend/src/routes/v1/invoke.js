@@ -3,67 +3,22 @@ import {
   asyncHandler,
   createHttpError,
 } from '../../middleware/errorHandler.js';
-import { invokeSorobanContract } from '../../services/invokeService.js';
+import {
+  invokeSorobanContract,
+  buildCallGraph,
+} from '../../services/invokeService.js';
+
+import { rateLimitMiddleware } from '../../middleware/rateLimiter.js';
+import { validateRequest } from '../../middleware/validation.js';
+import { invokeBodyV1 } from '../../schemas/sorobanSchemas.js';
 
 const router = express.Router();
 
-function validateInvokeRequest(body) {
-  const { contractId, functionName, args, network, sourceAccount } = body || {};
-  const errors = [];
-
-  if (!contractId) {
-    errors.push('contractId is required');
-  } else if (
-    typeof contractId !== 'string' ||
-    !/^C[A-Z0-9]{55}$/.test(contractId)
-  ) {
-    errors.push('contractId must be a valid Stellar contract ID');
-  }
-
-  if (!functionName) {
-    errors.push('functionName is required');
-  } else if (
-    typeof functionName !== 'string' ||
-    !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(functionName)
-  ) {
-    errors.push('functionName must be a valid identifier');
-  }
-
-  if (
-    args !== undefined &&
-    args !== null &&
-    (typeof args !== 'object' || Array.isArray(args))
-  ) {
-    errors.push('args must be an object');
-  }
-
-  if (
-    network !== undefined &&
-    network !== null &&
-    typeof network !== 'string'
-  ) {
-    errors.push('network must be a string');
-  }
-
-  if (
-    sourceAccount !== undefined &&
-    sourceAccount !== null &&
-    typeof sourceAccount !== 'string'
-  ) {
-    errors.push('sourceAccount must be a string');
-  }
-
-  return errors.length > 0 ? errors : null;
-}
-
 router.post(
   '/',
+  rateLimitMiddleware('invoke'),
+  validateRequest({ body: invokeBodyV1 }, { format: 'httpError' }),
   asyncHandler(async (req, res, next) => {
-    const errors = validateInvokeRequest(req.body);
-    if (errors) {
-      return next(createHttpError(400, 'Validation failed', errors));
-    }
-
     const requestId = `invoke-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
     const controller = new AbortController();
     req.on('aborted', () => controller.abort());
@@ -90,6 +45,7 @@ router.post(
         output: result.parsed,
         stdout: result.stdout,
         stderr: result.stderr,
+        graph: result.graph,
         message: `Function "${result.functionName}" invoked successfully`,
         invokedAt: result.endedAt,
       });
@@ -98,7 +54,13 @@ router.post(
         error?.message || 'Soroban invocation failed',
         error?.stderr ? `stderr: ${error.stderr}` : null,
       ].filter(Boolean);
-      return next(createHttpError(502, 'Invocation failed', details));
+      const httpError = createHttpError(502, 'Invocation failed', details);
+      if (error?.graph) {
+        httpError.graph = error.graph;
+      } else if (error?.stdout) {
+        httpError.graph = buildCallGraph({});
+      }
+      return next(httpError);
     }
   })
 );

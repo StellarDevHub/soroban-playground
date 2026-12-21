@@ -26,7 +26,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function deepEqual(left: unknown, right: unknown): boolean {
+function deepEqual(left: unknown, right: unknown, seen: Set<unknown> = new Set()): boolean {
   if (Object.is(left, right)) {
     return true;
   }
@@ -40,12 +40,23 @@ function deepEqual(left: unknown, right: unknown): boolean {
       return false;
     }
 
+    // A pair already being compared further up the stack is on a cycle. Two
+    // objects that are both self-referential at the same position are equal
+    // here; comparing further would recurse until the stack overflows.
+    if (seen.has(left)) {
+      return true;
+    }
+
+    seen.add(left);
+
     for (let index = 0; index < left.length; index += 1) {
-      if (!deepEqual(left[index], right[index])) {
+      if (!deepEqual(left[index], right[index], seen)) {
+        seen.delete(left);
         return false;
       }
     }
 
+    seen.delete(left);
     return true;
   }
 
@@ -57,12 +68,20 @@ function deepEqual(left: unknown, right: unknown): boolean {
       return false;
     }
 
+    if (seen.has(left)) {
+      return true;
+    }
+
+    seen.add(left);
+
     for (const key of leftKeys) {
-      if (!(key in right) || !deepEqual(left[key], right[key])) {
+      if (!(key in right) || !deepEqual(left[key], right[key], seen)) {
+        seen.delete(left);
         return false;
       }
     }
 
+    seen.delete(left);
     return true;
   }
 
@@ -82,7 +101,11 @@ function safeStringify(value: unknown): string {
     return "null";
   }
 
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+  if (
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
     return String(value);
   }
 
@@ -109,7 +132,31 @@ function toPath(path: string[]): string {
     .join("");
 }
 
-function collectBoundaryEntries(kind: "added" | "removed", value: unknown, path: string[], entries: DiffEntry[]): void {
+function collectBoundaryEntries(
+  kind: "added" | "removed",
+  value: unknown,
+  path: string[],
+  entries: DiffEntry[],
+  seen: Set<unknown> = new Set(),
+): void {
+  if (Array.isArray(value) || isRecord(value)) {
+    // Ledger values come off the wire, so a self-referential or mutually
+    // referential object is possible. Recursing into one without tracking
+    // visited nodes overflows the stack and takes the whole panel down, so a
+    // node already on the current path is reported as a single leaf instead.
+    if (seen.has(value)) {
+      entries.push({
+        kind,
+        path: toPath(path),
+        previous: kind === "removed" ? "[circular]" : undefined,
+        current: kind === "added" ? "[circular]" : undefined,
+      });
+      return;
+    }
+
+    seen.add(value);
+  }
+
   if (Array.isArray(value)) {
     if (value.length === 0) {
       entries.push({
@@ -118,10 +165,14 @@ function collectBoundaryEntries(kind: "added" | "removed", value: unknown, path:
         previous: kind === "removed" ? value : undefined,
         current: kind === "added" ? value : undefined,
       });
+      seen.delete(value);
       return;
     }
 
-    value.forEach((item, index) => collectBoundaryEntries(kind, item, [...path, String(index)], entries));
+    value.forEach((item, index) =>
+      collectBoundaryEntries(kind, item, [...path, String(index)], entries, seen),
+    );
+    seen.delete(value);
     return;
   }
 
@@ -134,12 +185,14 @@ function collectBoundaryEntries(kind: "added" | "removed", value: unknown, path:
         previous: kind === "removed" ? value : undefined,
         current: kind === "added" ? value : undefined,
       });
+      seen.delete(value);
       return;
     }
 
     for (const [key, nested] of nestedEntries) {
-      collectBoundaryEntries(kind, nested, [...path, key], entries);
+      collectBoundaryEntries(kind, nested, [...path, key], entries, seen);
     }
+    seen.delete(value);
     return;
   }
 
@@ -151,7 +204,12 @@ function collectBoundaryEntries(kind: "added" | "removed", value: unknown, path:
   });
 }
 
-function collectDiffEntries(previous: unknown, current: unknown, path: string[], entries: DiffEntry[]): void {
+function collectDiffEntries(
+  previous: unknown,
+  current: unknown,
+  path: string[],
+  entries: DiffEntry[],
+): void {
   if (deepEqual(previous, current)) {
     return;
   }
@@ -173,15 +231,28 @@ function collectDiffEntries(previous: unknown, current: unknown, path: string[],
     if (Array.isArray(previous) && Array.isArray(current)) {
       const maxLength = Math.max(previous.length, current.length);
       for (let index = 0; index < maxLength; index += 1) {
-        collectDiffEntries(previous[index], current[index], [...path, String(index)], entries);
+        collectDiffEntries(
+          previous[index],
+          current[index],
+          [...path, String(index)],
+          entries,
+        );
       }
       return;
     }
 
     if (isRecord(previous) && isRecord(current)) {
-      const keySet = new Set([...Object.keys(previous), ...Object.keys(current)]);
+      const keySet = new Set([
+        ...Object.keys(previous),
+        ...Object.keys(current),
+      ]);
       for (const key of keySet) {
-        collectDiffEntries(previous[key], current[key], [...path, key], entries);
+        collectDiffEntries(
+          previous[key],
+          current[key],
+          [...path, key],
+          entries,
+        );
       }
       return;
     }
@@ -195,7 +266,10 @@ function collectDiffEntries(previous: unknown, current: unknown, path: string[],
   });
 }
 
-function createDeepDiff(previous: LedgerState, current: LedgerState): DiffEntry[] {
+function createDeepDiff(
+  previous: LedgerState,
+  current: LedgerState,
+): DiffEntry[] {
   const entries: DiffEntry[] = [];
   collectDiffEntries(previous, current, [], entries);
   return entries;
@@ -224,7 +298,10 @@ function getTopLevelDiffKind(
   previousStorage: LedgerState,
   currentStorage: LedgerState,
 ): DiffKind | "unchanged" {
-  const existsBefore = Object.prototype.hasOwnProperty.call(previousStorage, key);
+  const existsBefore = Object.prototype.hasOwnProperty.call(
+    previousStorage,
+    key,
+  );
   const existsNow = Object.prototype.hasOwnProperty.call(currentStorage, key);
 
   if (!existsBefore && existsNow) {
@@ -267,11 +344,19 @@ export default function StorageViewer({
   capturedAt,
   onScrubTimeline,
 }: StorageViewerProps) {
-  const entries = Object.entries(storage).sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey));
+  const entries = Object.entries(storage).sort(([leftKey], [rightKey]) =>
+    leftKey.localeCompare(rightKey),
+  );
   const deepDiffEntries = createDeepDiff(previousStorage, storage);
-  const addedCount = deepDiffEntries.filter((entry) => entry.kind === "added").length;
-  const removedCount = deepDiffEntries.filter((entry) => entry.kind === "removed").length;
-  const changedCount = deepDiffEntries.filter((entry) => entry.kind === "changed").length;
+  const addedCount = deepDiffEntries.filter(
+    (entry) => entry.kind === "added",
+  ).length;
+  const removedCount = deepDiffEntries.filter(
+    (entry) => entry.kind === "removed",
+  ).length;
+  const changedCount = deepDiffEntries.filter(
+    (entry) => entry.kind === "changed",
+  ).length;
 
   return (
     <div className="flex flex-col space-y-4 p-5 bg-gray-900 border border-gray-800 rounded-xl shadow-lg mt-4">
@@ -280,7 +365,9 @@ export default function StorageViewer({
           <Database size={16} className="mr-2 text-cyan-400" />
           Contract Storage
         </h3>
-        {contextLabel ? <p className="text-xs text-gray-500 mb-3">{contextLabel}</p> : null}
+        {contextLabel ? (
+          <p className="text-xs text-gray-500 mb-3">{contextLabel}</p>
+        ) : null}
         <StorageTimeline
           totalFrames={totalFrames}
           currentFrame={currentFrame}
@@ -291,7 +378,9 @@ export default function StorageViewer({
       </div>
 
       {entries.length === 0 ? (
-        <p className="text-xs text-gray-500 italic">Storage is empty or inaccessible.</p>
+        <p className="text-xs text-gray-500 italic">
+          Storage is empty or inaccessible.
+        </p>
       ) : (
         <div className="bg-gray-950 border border-gray-800 rounded-lg p-3 font-mono text-sm overflow-x-auto">
           <table className="w-full text-left">
@@ -304,17 +393,29 @@ export default function StorageViewer({
             </thead>
             <tbody className="divide-y divide-gray-800/50">
               {entries.map(([key, value]) => {
-                const topLevelKind = getTopLevelDiffKind(key, previousStorage, storage);
+                const topLevelKind = getTopLevelDiffKind(
+                  key,
+                  previousStorage,
+                  storage,
+                );
                 return (
-                <tr key={key}>
-                  <td className={`py-2 pr-4 align-top ${rowClassesByKind(topLevelKind)}`}>{key}</td>
-                  <td className="py-2 pr-4 text-emerald-300 break-all">
-                    <pre className="whitespace-pre-wrap break-all">{renderValue(value)}</pre>
-                  </td>
-                  <td className={`py-2 align-top uppercase text-[11px] tracking-wide ${rowClassesByKind(topLevelKind)}`}>
-                    {topLevelKind}
-                  </td>
-                </tr>
+                  <tr key={key}>
+                    <td
+                      className={`py-2 pr-4 align-top ${rowClassesByKind(topLevelKind)}`}
+                    >
+                      {key}
+                    </td>
+                    <td className="py-2 pr-4 text-emerald-300 break-all">
+                      <pre className="whitespace-pre-wrap break-all">
+                        {renderValue(value)}
+                      </pre>
+                    </td>
+                    <td
+                      className={`py-2 align-top uppercase text-[11px] tracking-wide ${rowClassesByKind(topLevelKind)}`}
+                    >
+                      {topLevelKind}
+                    </td>
+                  </tr>
                 );
               })}
             </tbody>
@@ -324,7 +425,9 @@ export default function StorageViewer({
 
       <div className="rounded-lg border border-gray-800 bg-gray-950 p-3">
         <div className="flex items-center justify-between mb-3">
-          <p className="text-xs text-gray-400 uppercase tracking-wider">Frame Diff (Deep)</p>
+          <p className="text-xs text-gray-400 uppercase tracking-wider">
+            Frame Diff (Deep)
+          </p>
           <p className="text-[11px] text-gray-500">
             <span className="text-emerald-400">+{addedCount}</span> /{" "}
             <span className="text-rose-400">-{removedCount}</span> /{" "}
@@ -333,7 +436,9 @@ export default function StorageViewer({
         </div>
 
         {deepDiffEntries.length === 0 ? (
-          <p className="text-xs text-gray-500 italic">No changes from previous frame.</p>
+          <p className="text-xs text-gray-500 italic">
+            No changes from previous frame.
+          </p>
         ) : (
           <div className="max-h-56 overflow-y-auto rounded border border-gray-800">
             <table className="w-full text-left text-xs font-mono">
@@ -368,10 +473,14 @@ export default function StorageViewer({
                       {entry.path}
                     </td>
                     <td className="py-2 px-2 align-top text-gray-400 break-all">
-                      {entry.kind === "added" ? "∅" : renderValue(entry.previous)}
+                      {entry.kind === "added"
+                        ? "∅"
+                        : renderValue(entry.previous)}
                     </td>
                     <td className="py-2 px-2 align-top text-gray-200 break-all">
-                      {entry.kind === "removed" ? "∅" : renderValue(entry.current)}
+                      {entry.kind === "removed"
+                        ? "∅"
+                        : renderValue(entry.current)}
                     </td>
                   </tr>
                 ))}

@@ -1,13 +1,24 @@
 // Copyright (c) 2026 StellarDevTools
 // SPDX-License-Identifier: MIT
 
-//! # Tokenized Real Estate
+//! # Tokenized Real Estate (RWA)
 //!
 //! A Soroban smart contract providing:
 //! - Property listing: admin tokenizes properties into fractional shares.
-//! - Investment: investors buy shares at a fixed price per share.
+//! - Investment: **whitelisted** investors buy shares at a fixed price per share.
 //! - Rental distribution: admin deposits rental income; investors claim pro-rata.
-//! - Share transfers: investors can transfer shares to other addresses.
+//! - Share transfers: investors can transfer shares to **whitelisted** recipients.
+//! - KYC/AML compliance whitelist: admin approves or revokes investor addresses
+//!   before any asset-transfer operation is permitted.
+//!
+//! ## Security invariants
+//!
+//! 1. `buy_shares` requires the buyer to have `KycStatus::Approved`.
+//! 2. `transfer_shares` requires **both** sender and recipient to have
+//!    `KycStatus::Approved`.
+//! 3. Only the admin may approve or revoke KYC status.
+//! 4. All admin functions verify the caller matches the stored admin address via
+//!    `require_auth()` in addition to the address equality check.
 
 #![no_std]
 
@@ -18,10 +29,11 @@ mod types;
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, String};
 
 use crate::storage::{
-    get_admin, get_ownership, get_property, get_property_count, has_ownership, is_initialized,
-    remove_ownership, set_admin, set_ownership, set_property, set_property_count,
+    get_admin, get_kyc_status, get_ownership, get_property, get_property_count, has_ownership,
+    is_initialized, remove_ownership, set_admin, set_kyc_status, set_ownership, set_property,
+    set_property_count,
 };
-use crate::types::{Error, Ownership, Property};
+use crate::types::{Error, KycStatus, Ownership, Property};
 
 #[contract]
 pub struct RealEstateContract;
@@ -38,6 +50,36 @@ impl RealEstateContract {
         set_admin(&env, &admin);
         set_property_count(&env, 0);
         Ok(())
+    }
+
+    // ── KYC / AML whitelist management (admin only) ───────────────────────────
+
+    /// Approve an investor address, granting them permission to buy and receive
+    /// shares.  Must be called by the admin before any asset-transfer operation
+    /// can succeed for the given address.
+    pub fn approve_investor(env: Env, admin: Address, investor: Address) -> Result<(), Error> {
+        Self::assert_admin(&env, &admin)?;
+        set_kyc_status(&env, &investor, KycStatus::Approved);
+        env.events()
+            .publish((symbol_short!("kyc_ok"), investor.clone()), ());
+        Ok(())
+    }
+
+    /// Revoke an investor address, blocking them from buying shares or
+    /// receiving transfers going forward.  Existing share balances are
+    /// preserved so the investor can still claim rental income; however they
+    /// cannot acquire additional shares until re-approved.
+    pub fn revoke_investor(env: Env, admin: Address, investor: Address) -> Result<(), Error> {
+        Self::assert_admin(&env, &admin)?;
+        set_kyc_status(&env, &investor, KycStatus::Revoked);
+        env.events()
+            .publish((symbol_short!("kyc_rev"), investor.clone()), ());
+        Ok(())
+    }
+
+    /// Return the current `KycStatus` for an address.
+    pub fn kyc_status(env: Env, investor: Address) -> KycStatus {
+        get_kyc_status(&env, &investor)
     }
 
     // ── Property management (admin) ───────────────────────────────────────────
@@ -113,7 +155,14 @@ impl RealEstateContract {
 
     // ── Investor actions ──────────────────────────────────────────────────────
 
-    /// Buy `shares` in a listed property. Returns total cost in stroops.
+    /// Buy `shares` in a listed property.
+    ///
+    /// # KYC/AML enforcement
+    /// The caller (`investor`) **must** have `KycStatus::Approved`.  Any other
+    /// status (Pending or Revoked) causes `Error::NotWhitelisted` or
+    /// `Error::Blacklisted` respectively.
+    ///
+    /// Returns total cost in stroops.
     pub fn buy_shares(
         env: Env,
         investor: Address,
@@ -122,6 +171,9 @@ impl RealEstateContract {
     ) -> Result<i128, Error> {
         Self::assert_initialized(&env)?;
         investor.require_auth();
+
+        // ── KYC/AML gate ────────────────────────────────────────────────────
+        Self::assert_whitelisted(&env, &investor)?;
 
         if shares == 0 {
             return Err(Error::ZeroShares);
@@ -162,6 +214,10 @@ impl RealEstateContract {
     }
 
     /// Transfer `shares` from caller to `recipient`.
+    ///
+    /// # KYC/AML enforcement
+    /// **Both** `from` and `to` must have `KycStatus::Approved`.  This prevents
+    /// whitelisted investors from routing assets to non-compliant recipients.
     pub fn transfer_shares(
         env: Env,
         from: Address,
@@ -171,6 +227,10 @@ impl RealEstateContract {
     ) -> Result<(), Error> {
         Self::assert_initialized(&env)?;
         from.require_auth();
+
+        // ── KYC/AML gate – both sender and recipient ─────────────────────────
+        Self::assert_whitelisted(&env, &from)?;
+        Self::assert_whitelisted(&env, &to)?;
 
         if shares == 0 {
             return Err(Error::ZeroShares);
@@ -212,11 +272,7 @@ impl RealEstateContract {
     }
 
     /// Claim pro-rata rental income for an investor. Returns amount claimed.
-    pub fn claim_rental(
-        env: Env,
-        investor: Address,
-        property_id: u32,
-    ) -> Result<i128, Error> {
+    pub fn claim_rental(env: Env, investor: Address, property_id: u32) -> Result<i128, Error> {
         Self::assert_initialized(&env)?;
         investor.require_auth();
 
@@ -243,7 +299,11 @@ impl RealEstateContract {
         get_property(&env, property_id)
     }
 
-    pub fn get_ownership(env: Env, investor: Address, property_id: u32) -> Result<Ownership, Error> {
+    pub fn get_ownership(
+        env: Env,
+        investor: Address,
+        property_id: u32,
+    ) -> Result<Ownership, Error> {
         get_ownership(&env, property_id, &investor)
     }
 
@@ -280,9 +340,7 @@ impl RealEstateContract {
             return 0;
         }
         // claimable = new_rental * shares / total_shares
-        new_rental
-            .saturating_mul(ownership.shares as i128)
-            / (property.total_shares as i128)
+        new_rental.saturating_mul(ownership.shares as i128) / (property.total_shares as i128)
     }
 
     fn assert_initialized(env: &Env) -> Result<(), Error> {
@@ -300,5 +358,18 @@ impl RealEstateContract {
             return Err(Error::Unauthorized);
         }
         Ok(())
+    }
+
+    /// Enforce that an address has an `Approved` KYC status.
+    ///
+    /// - `KycStatus::Pending`  → `Error::NotWhitelisted`
+    /// - `KycStatus::Revoked`  → `Error::Blacklisted`
+    /// - `KycStatus::Approved` → passes
+    fn assert_whitelisted(env: &Env, addr: &Address) -> Result<(), Error> {
+        match get_kyc_status(env, addr) {
+            KycStatus::Approved => Ok(()),
+            KycStatus::Revoked => Err(Error::Blacklisted),
+            KycStatus::Pending => Err(Error::NotWhitelisted),
+        }
     }
 }

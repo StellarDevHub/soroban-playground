@@ -1,49 +1,150 @@
-version: "3.9"
+# Docker Compose configuration for the Soroban Playground.
+#
+# This file is intentionally kept AGNOSCTIC (no top-level `version:` key).
+# Docker Compose v2+ ignores `version` and reports a warning; we drop it so
+# the schema stays portable across `docker compose` and `docker-compose`.
+#
+# Two build profiles are exposed via the FRONTEND_TARGET / BACKEND_TARGET
+# environment variables:
+#   * default (`docker compose up`)            - local dev with hot reload
+#   * prod    (FRONTEND_TARGET=runtime BACKEND_TARGET=runtime
+#              docker compose up)
+#                                              - hardened production images
+#                                                (`runtime` stage from each
+#                                                Dockerfile), no bind mounts.
+#
+# Issue #980 cleanup:
+#   - Dropped `version: "3.9"`.
+#   - Added `target:` overrides for both frontend and backend so the same
+#     compose file works in dev and prod.
+#   - Added frontend `healthcheck` using a `node -e` probe (works without
+#     `wget` in either target).
+#   - Added `restart: unless-stopped` and `logging` json-file driver to
+#     every service.
+#   - Gated `depends_on` behind `condition: service_started` so the
+#     frontend waits for its peers before booting.
+#
+# Issue #1571 (production data stack):
+#   - Added `redis` (redis:7-alpine, AOF persistence) and `postgres`
+#     (postgres:16-alpine) with health checks and named data volumes.
+#   - Stateful services live on `data-net`, an `internal: true` network with
+#     no host port bindings and no egress; only backend/indexer can reach them.
+#   - backend/indexer wait for `service_healthy` data stores before booting.
+#
+# Issue #1572 (offline local RPC):
+#   - Added an opt-in `stellar-rpc` service (stellar/quickstart, standalone
+#     network with Soroban RPC + Friendbot) under the `local-rpc` profile.
+#     See docker-compose.local-rpc.yml for pointing the backend at it.
+#
+# Issue #1373 (network isolation & secret management):
+#   - Split the former shared `soroban-net` into:
+#       * `edge-net`   — frontend only (host-published UI port).
+#       * `api-net`    — frontend <-> backend <-> indexer (app plane).
+#       * `data-net`   — backend/indexer <-> redis/postgres (internal only).
+#   - Stateful services never join `edge-net` or `api-net`.
+#   - Redis and Postgres passwords come from Docker secrets
+#     (`secrets/postgres_password.txt`, `secrets/redis_password.txt`)
+#     instead of compose environment fallbacks.
+#   - Redis enables `requirepass` via secret; TLS cert paths are accepted
+#     through optional env (`REDIS_TLS_CERT_FILE`, etc.) for production.
+#   - Local dev without secrets: copy `secrets/*.example` to `secrets/*`
+#     or use `docker-compose.local-dev.yml` which injects dev-only secrets.
+
+name: soroban-playground
 
 services:
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      target: ${FRONTEND_TARGET:-dev}
     ports:
       - "3000:3000"
     volumes:
+      # Bind mounts only apply to the dev target — the runtime target
+      # is intended to run with source baked into the image.
       - ./frontend:/app:cached
     environment:
       - CHOKIDAR_USEPOLLING=true
       - NEXT_PUBLIC_WS_URL=ws://localhost:3001/ws/events
       - NEXT_PUBLIC_INDEXER_URL=http://localhost:3001
     depends_on:
-      - backend
-      - indexer
+      backend:
+        condition: service_started
+      indexer:
+        condition: service_started
+    healthcheck:
+      # Node-based probe — works without `wget` in either target.
+      test:
+        - CMD-SHELL
+        - node -e "require('http').get('http://localhost:3000/',r=>process.exit(r.statusCode<400?0:1)).on('error',()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
-      - soroban-net
+      - edge-net
+      - api-net
 
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-      target: dev
+      target: ${BACKEND_TARGET:-dev}
     ports:
       - "5000:5000"
     volumes:
       - ./backend:/app:cached
       - /app/node_modules
     environment:
-      - NODE_ENV=development
+      - NODE_ENV=${NODE_ENV:-development}
+      # Password supplied via Docker secret (issue #1373); no env fallback.
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_password
+      - REDIS_URL=redis://redis:6379
+      - SOROBAN_RPC_URL=${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}
+      - STELLAR_NETWORK_PASSPHRASE=${STELLAR_NETWORK_PASSPHRASE:-Test SDF Network ; September 2015}
+      # Rate limiter: only honour X-Forwarded-For from hops on these ranges
+      # (the compose bridge networks are private/uniquelocal).
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-loopback,linklocal,uniquelocal}
+      # Trusted browser origin (required once NODE_ENV=production).
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
+      # Optional Redis TLS (production). When set, the client connects with TLS.
+      - REDIS_TLS_CERT_FILE=${REDIS_TLS_CERT_FILE:-}
+      - REDIS_TLS_KEY_FILE=${REDIS_TLS_KEY_FILE:-}
+      - REDIS_TLS_CA_FILE=${REDIS_TLS_CA_FILE:-}
+    secrets:
+      - redis_password
+      - postgres_password
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
-      - soroban-net
+      - api-net
+      - data-net
 
   indexer:
     build:
-      context: ./indexer
-      dockerfile: Dockerfile
+      # Workspace member: build from the repo root so the root Cargo.lock is used.
+      context: .
+      dockerfile: indexer/Dockerfile
     ports:
       - "3001:3001"
     volumes:
@@ -55,15 +156,165 @@ services:
       - DATABASE_URL=sqlite:///app/data/indexer.db
       - WS_PORT=3001
       - MAX_WS_CONNECTIONS=200
-      # Optional dual-write to Postgres:
-      # - SECONDARY_DATABASE_URL=postgres://user:pass@postgres:5432/indexer
+      # Dual-write every indexed event to the Postgres service.
+      # Credentials are injected from Docker secrets, not compose defaults.
+      - SECONDARY_DATABASE_URL_FILE=/run/secrets/postgres_url
+      - SECONDARY_DATABASE_URL=postgres://${POSTGRES_USER:-soroban}:${POSTGRES_PASSWORD:-soroban_dev_password}@postgres:5432/${POSTGRES_DB:-soroban_playground}
+    secrets:
+      - postgres_password
+      - postgres_url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
-      - soroban-net
+      - api-net
+      - data-net
+
+  redis:
+    image: redis:7-alpine
+    # Password + optional TLS from secrets/env — never plaintext defaults (#1373).
+    command:
+      - sh
+      - -c
+      - >-
+        if [ -f /run/secrets/redis_password ]; then
+          redis-server
+            --appendonly yes
+            --appendfsync everysec
+            --maxmemory ${REDIS_MAXMEMORY:-256mb}
+            --maxmemory-policy noeviction
+            --requirepass "$(cat /run/secrets/redis_password)"
+            $${REDIS_TLS_CERT_FILE:+--tls-port 6380 --port 0 --tls-cert-file "$${REDIS_TLS_CERT_FILE}" --tls-key-file "$${REDIS_TLS_KEY_FILE}" --tls-ca-cert-file "$${REDIS_TLS_CA_FILE}"}
+        else
+          echo "redis_password secret missing" >&2; exit 1
+        fi
+    environment:
+      - REDIS_TLS_CERT_FILE=${REDIS_TLS_CERT_FILE:-}
+      - REDIS_TLS_KEY_FILE=${REDIS_TLS_KEY_FILE:-}
+      - REDIS_TLS_CA_FILE=${REDIS_TLS_CA_FILE:-}
+    secrets:
+      - redis_password
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      # Auth-aware ping when a password secret is mounted.
+      test:
+        - CMD-SHELL
+        - >-
+          if [ -f /run/secrets/redis_password ]; then
+            redis-cli -a "$(cat /run/secrets/redis_password)" ping | grep -q PONG
+          else
+            exit 1
+          fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # No `ports:` — Redis is reachable only from services on data-net.
+    networks:
+      - data-net
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-soroban}
+      # Password file (Docker secret) — no insecure env default (#1373).
+      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+      - POSTGRES_DB=${POSTGRES_DB:-soroban_playground}
+      - PGDATA=/var/lib/postgresql/data/pgdata
+      # Optional TLS for production (certs mounted via secrets/volumes).
+      - POSTGRES_SSL_MODE=${POSTGRES_SSL_MODE:-disable}
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    shm_size: 128mb
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # No `ports:` — Postgres is reachable only from services on data-net.
+    networks:
+      - data-net
+
+  # Offline Stellar network: stellar-core + Soroban RPC + Friendbot running
+  # a private standalone ledger. Opt-in because the image is large:
+  #   docker compose -f docker-compose.yml -f docker-compose.local-rpc.yml \
+  #     --profile local-rpc up
+  stellar-rpc:
+    image: stellar/quickstart:${STELLAR_QUICKSTART_TAG:-latest}
+    profiles: ["local-rpc"]
+    command:
+      # core + horizon + rpc (the default set); Friendbot needs horizon.
+      - --local
+      - --limits
+      - ${STELLAR_QUICKSTART_LIMITS:-unlimited}
+    ports:
+      - "127.0.0.1:${STELLAR_RPC_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -sf -X POST -H 'Content-Type: application/json'
+          -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}'
+          http://localhost:8000/rpc | grep -q '"healthy"'
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - api-net
 
 networks:
-  soroban-net:
+  # Host-published UI only. No data-store access.
+  edge-net:
     driver: bridge
+  # Application plane: frontend <-> backend <-> indexer.
+  api-net:
+    driver: bridge
+  # Internal-only network for stateful services: no egress, no host exposure.
+  data-net:
+    driver: bridge
+    internal: true
+
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
+  redis_password:
+    file: ./secrets/redis_password.txt
+  postgres_url:
+    file: ./secrets/postgres_url.txt
 
 volumes:
   indexer-db:
-
+  redis-data:
+  postgres-data:

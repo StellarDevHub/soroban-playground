@@ -7,7 +7,7 @@ const CONTRACT_ID_RE = /^C[A-Z0-9]{55}$/;
 
 export default function SportsPredictionPage() {
   const [contractId, setContractId] = useState(
-    process.env.NEXT_PUBLIC_SPORTS_MARKET_CONTRACT_ID?.trim() ?? ""
+    process.env.NEXT_PUBLIC_SPORTS_MARKET_CONTRACT_ID?.trim() ?? "",
   );
   const [walletAddress, setWalletAddress] = useState("");
   const [inputContract, setInputContract] = useState(contractId);
@@ -25,7 +25,7 @@ export default function SportsPredictionPage() {
   }
 
   return (
-    <main className="min-h-screen bg-gray-950 text-white p-4 md:p-8">
+    <section className="min-h-screen bg-gray-950 text-white p-4 md:p-8">
       <div className="max-w-2xl mx-auto space-y-6">
         {/* Page header */}
         <header>
@@ -58,10 +58,16 @@ export default function SportsPredictionPage() {
                 onChange={(e) => setInputContract(e.target.value)}
                 placeholder="C…"
                 className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500"
-                aria-describedby={contractError ? "sp-contract-error" : undefined}
+                aria-describedby={
+                  contractError ? "sp-contract-error" : undefined
+                }
               />
               {contractError && (
-                <p id="sp-contract-error" className="text-xs text-red-400 mt-1" role="alert">
+                <p
+                  id="sp-contract-error"
+                  className="text-xs text-red-400 mt-1"
+                  role="alert"
+                >
                   {contractError}
                 </p>
               )}
@@ -96,6 +102,6 @@ export default function SportsPredictionPage() {
           walletAddress={walletAddress}
         />
       </div>
-    </main>
+    </section>
   );
 }

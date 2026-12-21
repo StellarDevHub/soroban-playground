@@ -1,9 +1,16 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useFreighterWallet } from "@/hooks/useFreighterWallet";
+import NetworkSwitcher from "@/components/NetworkSwitcher";
 import {
   Activity,
   AlertTriangle,
@@ -13,7 +20,6 @@ import {
   ChevronDown,
   Code2,
   Coins,
-  Compass,
   Database,
   FileText,
   Fingerprint,
@@ -48,91 +54,111 @@ type NavGroup = {
   items: NavItem[];
 };
 
-export default function ResponsiveNav({ children }: { children: React.ReactNode }) {
+const NAVIGATION: NavGroup[] = [
+  {
+    groupName: "Core IDE & Ops",
+    items: [
+      { name: "IDE Playground", href: "/playground", icon: Code2 },
+      { name: "Compile Dashboard", href: "/compile-dashboard", icon: Zap },
+      { name: "Docs & Reference", href: "/docs", icon: BookOpen },
+      { name: "Audit Explorer", href: "/audit", icon: Shield },
+      { name: "Search Utility", href: "/search", icon: Search },
+      { name: "Ledger Migration", href: "/migration", icon: Send },
+      { name: "Rate Limits", href: "/rate-limits", icon: Sliders },
+    ],
+  },
+  {
+    groupName: "DeFi Suite",
+    items: [
+      { name: "Synthetic Assets", href: "/", icon: Coins },
+      { name: "Limit Order Book", href: "/orderbook", icon: Boxes },
+      { name: "Stablecoin Peg", href: "/stablecoin", icon: Waves },
+      { name: "Yield Optimizer", href: "/yield-optimizer", icon: TrendingUp },
+      { name: "NFT AMM Pool", href: "/nft-amm", icon: Activity },
+    ],
+  },
+  {
+    groupName: "Governance & Trust",
+    items: [
+      { name: "Governance Portal", href: "/governance/history", icon: Users },
+      {
+        name: "Quadratic Voting",
+        href: "/quadratic-voting",
+        icon: Fingerprint,
+      },
+      { name: "Treasury Panel", href: "/treasury", icon: Wallet },
+      { name: "Bug Bounty Program", href: "/bug-bounty", icon: AlertTriangle },
+    ],
+  },
+  {
+    groupName: "Real World Assets",
+    items: [
+      { name: "Tokenized REIT", href: "/reit", icon: Building2 },
+      { name: "Patent Registry", href: "/patents", icon: FileText },
+      { name: "Music Licensing", href: "/music-licensing", icon: Music },
+      { name: "Data Marketplace", href: "/data-marketplace", icon: Database },
+      { name: "Content Publishing", href: "/content-publishing", icon: Globe },
+    ],
+  },
+  {
+    groupName: "Gaming & Sports",
+    items: [
+      { name: "Sports Dashboard", href: "/sports", icon: Trophy },
+      { name: "Sports Prediction", href: "/sports-prediction", icon: Target },
+    ],
+  },
+];
+
+const formatAddress = (addr: string | null) => {
+  if (!addr) return "";
+  return `${addr.slice(0, 5)}...${addr.slice(-4)}`;
+};
+
+export default function ResponsiveNav({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
   const pathname = usePathname();
   const wallet = useFreighterWallet();
   const [isOpen, setIsOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
-    "Core IDE & Ops": true,
-    "DeFi Suite": true,
-    "Governance & Trust": true,
-    "Real World Assets": false,
-    "Gaming & Sports": false,
-  });
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
+    {
+      "Core IDE & Ops": true,
+      "DeFi Suite": true,
+      "Governance & Trust": true,
+      "Real World Assets": false,
+      "Gaming & Sports": false,
+    },
+  );
   const drawerRef = useRef<HTMLDivElement>(null);
   const hamburgerRef = useRef<HTMLButtonElement>(null);
-  const [reducedMotion, setReducedMotion] = useState(() => {
-    if (typeof window !== "undefined") {
-      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    }
-    return false;
-  });
+  const triggerRef = useRef<HTMLElement | null>(null);
+
+  const prefersReducedMotion = () =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
     const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
     mq.addEventListener("change", handler);
     return () => mq.removeEventListener("change", handler);
   }, []);
 
-  const navigation: NavGroup[] = [
-    {
-      groupName: "Core IDE & Ops",
-      items: [
-        { name: "IDE Playground", href: "/playground", icon: Code2 },
-        { name: "Compile Dashboard", href: "/compile-dashboard", icon: Zap },
-        { name: "Docs & Reference", href: "/docs", icon: BookOpen },
-        { name: "Audit Explorer", href: "/audit", icon: Shield },
-        { name: "Search Utility", href: "/search", icon: Search },
-        { name: "Ledger Migration", href: "/migration", icon: Send },
-        { name: "Rate Limits", href: "/rate-limits", icon: Sliders },
-      ],
-    },
-    {
-      groupName: "DeFi Suite",
-      items: [
-        { name: "Synthetic Assets", href: "/", icon: Coins },
-        { name: "Limit Order Book", href: "/orderbook", icon: Boxes },
-        { name: "Stablecoin Peg", href: "/stablecoin", icon: Waves },
-        { name: "Yield Optimizer", href: "/yield-optimizer", icon: TrendingUp },
-        { name: "NFT AMM Pool", href: "/nft-amm", icon: Activity },
-      ],
-    },
-    {
-      groupName: "Governance & Trust",
-      items: [
-        { name: "Governance Portal", href: "/governance/history", icon: Users },
-        { name: "Quadratic Voting", href: "/quadratic-voting", icon: Fingerprint },
-        { name: "Treasury Panel", href: "/treasury", icon: Wallet },
-        { name: "Bug Bounty Program", href: "/bug-bounty", icon: AlertTriangle },
-      ],
-    },
-    {
-      groupName: "Real World Assets",
-      items: [
-        { name: "Tokenized REIT", href: "/reit", icon: Building2 },
-        { name: "Patent Registry", href: "/patents", icon: FileText },
-        { name: "Music Licensing", href: "/music-licensing", icon: Music },
-        { name: "Data Marketplace", href: "/data-marketplace", icon: Database },
-        { name: "Content Publishing", href: "/content-publishing", icon: Globe },
-      ],
-    },
-    {
-      groupName: "Gaming & Sports",
-      items: [
-        { name: "Sports Dashboard", href: "/sports", icon: Trophy },
-        { name: "Sports Prediction", href: "/sports-prediction", icon: Target },
-      ],
-    },
-  ];
-
-  const toggleGroup = (groupName: string) => {
+  const toggleGroup = useCallback((groupName: string) => {
     setExpandedGroups((prev) => ({ ...prev, [groupName]: !prev[groupName] }));
-  };
+  }, []);
 
-  const getActiveItemName = () => {
-    for (const group of navigation) {
+  const activeItemName = useMemo(() => {
+    for (const group of NAVIGATION) {
       const active = group.items.find((item) => item.href === pathname);
       if (active) return active.name;
     }
@@ -140,24 +166,41 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
     if (pathname.startsWith("/music-licensing")) return "Music Licensing";
     if (pathname.startsWith("/governance")) return "Governance Portal";
     return "Stellar Playground";
-  };
+  }, [pathname]);
 
-  const formatAddress = (addr: string | null) => {
-    if (!addr) return "";
-    return `${addr.slice(0, 5)}...${addr.slice(-4)}`;
-  };
+  const isActive = useCallback(
+    (href: string) => {
+      if (href === "/") {
+        return pathname === "/";
+      }
+      return pathname.startsWith(href);
+    },
+    [pathname],
+  );
 
-  const isActive = (href: string) => {
-    if (href === "/") {
-      return pathname === "/";
-    }
-    return pathname.startsWith(href);
-  };
+  const openDrawer = useCallback((trigger?: HTMLElement | null) => {
+    triggerRef.current = trigger ?? hamburgerRef.current;
+    setIsOpen(true);
+  }, []);
 
   const closeDrawer = useCallback(() => {
     setIsOpen(false);
-    hamburgerRef.current?.focus();
+    triggerRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (isOpen && drawerRef.current) {
+      const focusable = drawerRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])',
+      );
+      if (focusable.length > 0) {
+        const closeBtn = drawerRef.current.querySelector<HTMLElement>(
+          'button[aria-label="Close navigation"]',
+        );
+        (closeBtn || focusable[0])?.focus();
+      }
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -252,7 +295,7 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
 
         {/* Navigation list */}
         <div className="flex-1 overflow-y-auto py-4 px-3 space-y-5 scrollbar-thin scrollbar-thumb-slate-800">
-          {navigation.map((group) => (
+          {NAVIGATION.map((group) => (
             <div key={group.groupName} className="space-y-1">
               {!collapsed && (
                 <button
@@ -287,11 +330,15 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                       >
                         <item.icon
                           className={`shrink-0 transition-transform group-hover:scale-105 ${
-                            active ? "text-teal-400" : "text-slate-400 group-hover:text-slate-200"
+                            active
+                              ? "text-teal-400"
+                              : "text-slate-400 group-hover:text-slate-200"
                           }`}
                           size={16}
                         />
-                        {!collapsed && <span className="truncate">{item.name}</span>}
+                        {!collapsed && (
+                          <span className="truncate">{item.name}</span>
+                        )}
                         {!collapsed && item.badge && (
                           <span className="ml-auto px-1.5 py-0.5 text-[9px] rounded bg-teal-500/20 border border-teal-500/30 text-teal-300 font-semibold font-mono">
                             {item.badge}
@@ -316,7 +363,9 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                 </span>
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    wallet.status === "connected" ? "bg-emerald-400 animate-pulse" : "bg-slate-600"
+                    wallet.status === "connected"
+                      ? "bg-emerald-400 animate-pulse"
+                      : "bg-slate-600"
                   }`}
                 />
               </div>
@@ -327,7 +376,10 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                     {formatAddress(wallet.address)}
                   </p>
                   <p className="text-[10px] text-slate-500 font-medium">
-                    Network: <span className="text-slate-300 uppercase">{wallet.network}</span>
+                    Network:{" "}
+                    <span className="text-slate-300 uppercase">
+                      {wallet.network}
+                    </span>
                   </p>
                 </div>
               ) : (
@@ -355,44 +407,55 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
         />
       )}
 
-      {/* Mobile Sidebar Drawer */}
+      {/* Mobile Sidebar / Bottom Sheet Drawer */}
       <aside
+        id="mobile-navigation-drawer"
         ref={drawerRef}
         role="dialog"
         aria-modal="true"
         aria-label="Navigation"
-        className={`fixed inset-y-0 left-0 z-40 w-64 bg-slate-950/90 border-r border-slate-800/60 backdrop-blur-2xl flex flex-col md:hidden ${
+        className={`fixed inset-y-0 left-0 z-40 w-72 max-w-[85vw] bg-slate-950/95 border-r border-slate-800/80 backdrop-blur-2xl flex flex-col md:hidden shadow-2xl ${
           reducedMotion
             ? isOpen
               ? "translate-x-0"
               : "-translate-x-full"
-            : `transition-transform duration-300 ${
+            : `transition-transform duration-300 ease-in-out ${
                 isOpen ? "translate-x-0" : "-translate-x-full"
               }`
         }`}
       >
+        {/* Mobile bottom-sheet pull handle */}
+        <div
+          className="w-10 h-1 bg-slate-700/80 rounded-full mx-auto my-2 shrink-0 md:hidden"
+          aria-hidden="true"
+        />
+
         <div className="h-16 flex items-center justify-between px-4 border-b border-slate-800/60">
           <Link
             href="/"
             onClick={closeDrawer}
             className="flex items-center gap-2 min-h-[44px]"
           >
-            <Orbit size={18} className="text-teal-400 animate-spin-[duration:12s]" />
+            <Orbit
+              size={18}
+              className="text-teal-400 animate-spin-[duration:12s]"
+            />
             <span className="font-semibold text-sm tracking-wider uppercase text-white">
               Soroban Playground
             </span>
           </Link>
           <button
             onClick={closeDrawer}
-            className="flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg text-slate-400 hover:bg-white/5"
+            className="flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg text-slate-400 hover:bg-white/5 transition-colors"
             aria-label="Close navigation"
+            aria-controls="mobile-navigation-drawer"
           >
             <X size={18} />
           </button>
         </div>
 
         <div className="flex-1 overflow-y-auto py-4 px-3 space-y-4">
-          {navigation.map((group) => (
+          {NAVIGATION.map((group) => (
             <div key={group.groupName} className="space-y-1">
               <p className="px-3 py-1 text-[9px] font-semibold text-slate-500 uppercase tracking-widest">
                 {group.groupName}
@@ -411,7 +474,10 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                           : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.02]"
                       }`}
                     >
-                      <item.icon size={16} className={active ? "text-teal-400" : "text-slate-400"} />
+                      <item.icon
+                        size={16}
+                        className={active ? "text-teal-400" : "text-slate-400"}
+                      />
                       <span>{item.name}</span>
                     </Link>
                   );
@@ -429,7 +495,9 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
               </span>
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  wallet.status === "connected" ? "bg-emerald-400 animate-pulse" : "bg-slate-600"
+                  wallet.status === "connected"
+                    ? "bg-emerald-400 animate-pulse"
+                    : "bg-slate-600"
                 }`}
               />
             </div>
@@ -461,10 +529,11 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
           <div className="flex items-center gap-3">
             <button
               ref={hamburgerRef}
-              onClick={() => setIsOpen(true)}
+              onClick={() => openDrawer(hamburgerRef.current)}
               className="flex items-center justify-center min-w-[44px] min-h-[44px] -ml-2 rounded-lg text-slate-400 hover:bg-white/5 md:hidden"
               aria-label="Open navigation"
               aria-expanded={isOpen}
+              aria-controls="mobile-navigation-drawer"
             >
               <Menu size={20} />
             </button>
@@ -474,21 +543,23 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
               <span className="hidden sm:inline-flex text-xs font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-400 transition-colors">
                 Soroban Play
               </span>
-              <span className="hidden sm:inline text-slate-600 font-light">/</span>
+              <span className="hidden sm:inline text-slate-600 font-light">
+                /
+              </span>
               <h1 className="text-xs sm:text-sm font-semibold tracking-wider text-white uppercase bg-slate-800/60 border border-slate-700/40 px-2.5 py-1 rounded-lg">
-                {getActiveItemName()}
+                {activeItemName}
               </h1>
             </div>
           </div>
 
           <div className="flex items-center gap-3">
-            {/* Network indicator */}
-            {wallet.status === "connected" && wallet.network && (
-              <span className="hidden xs:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-500/10 border border-teal-500/20 text-teal-400 text-[10px] font-semibold tracking-wider uppercase">
-                <Compass size={11} />
-                {wallet.network}
-              </span>
-            )}
+            {/* Multi-Network RPC Switcher with Latency Monitor */}
+            <NetworkSwitcher
+              isWalletConnected={
+                wallet.status === "connected" && Boolean(wallet.address)
+              }
+              walletNetwork={wallet.network}
+            />
 
             {/* Main Action Wallet Button */}
             {wallet.status === "connected" && wallet.address ? (
@@ -497,7 +568,9 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                 className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 text-xs font-medium transition-all hover:bg-slate-800 hover:border-slate-700 shadow-sm"
               >
                 <div className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span className="font-mono text-xs">{formatAddress(wallet.address)}</span>
+                <span className="font-mono text-xs">
+                  {formatAddress(wallet.address)}
+                </span>
               </button>
             ) : (
               <button
@@ -505,16 +578,94 @@ export default function ResponsiveNav({ children }: { children: React.ReactNode 
                 disabled={wallet.status === "connecting"}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-teal-400 to-teal-500 hover:from-teal-300 hover:to-teal-400 text-slate-950 font-semibold text-xs transition-all shadow-[0_0_15px_rgba(45,212,191,0.2)] hover:shadow-[0_0_20px_rgba(45,212,191,0.3)] disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                <Zap size={13} className={wallet.status === "connecting" ? "animate-pulse" : ""} />
-                {wallet.status === "connecting" ? "Connecting..." : "Link Wallet"}
+                <Zap
+                  size={13}
+                  className={
+                    wallet.status === "connecting" ? "animate-pulse" : ""
+                  }
+                />
+                {wallet.status === "connecting"
+                  ? "Connecting..."
+                  : "Link Wallet"}
               </button>
             )}
           </div>
         </header>
 
         {/* Dynamic Children Panel */}
-        <main className="flex-1">{children}</main>
+        <main className="flex-1 pb-16 md:pb-0">{children}</main>
+
+        {/* Mobile Bottom-Bar Navigation */}
+        <nav
+          role="navigation"
+          aria-label="Mobile bottom navigation"
+          className="fixed bottom-0 left-0 right-0 z-30 md:hidden bg-slate-950/95 border-t border-slate-800/80 backdrop-blur-xl px-2 py-1 flex items-center justify-around pb-[max(env(safe-area-inset-bottom),0.5rem)] shadow-lg"
+        >
+          <Link
+            href="/playground"
+            className={`flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-2 py-1 rounded-xl text-[10px] font-medium transition-colors ${
+              isActive("/playground")
+                ? "text-teal-300 bg-teal-500/10"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+            aria-label="IDE Playground"
+          >
+            <Code2
+              size={18}
+              className={isActive("/playground") ? "text-teal-400" : "text-slate-400"}
+            />
+            <span className="mt-0.5">Editor</span>
+          </Link>
+
+          <Link
+            href="/compile-dashboard"
+            className={`flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-2 py-1 rounded-xl text-[10px] font-medium transition-colors ${
+              isActive("/compile-dashboard")
+                ? "text-teal-300 bg-teal-500/10"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+            aria-label="Compile Dashboard"
+          >
+            <Zap
+              size={18}
+              className={
+                isActive("/compile-dashboard") ? "text-teal-400" : "text-slate-400"
+              }
+            />
+            <span className="mt-0.5">Compile</span>
+          </Link>
+
+          <Link
+            href="/docs"
+            className={`flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-2 py-1 rounded-xl text-[10px] font-medium transition-colors ${
+              isActive("/docs")
+                ? "text-teal-300 bg-teal-500/10"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+            aria-label="Docs and Reference"
+          >
+            <BookOpen
+              size={18}
+              className={isActive("/docs") ? "text-teal-400" : "text-slate-400"}
+            />
+            <span className="mt-0.5">Docs</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={(e) => openDrawer(e.currentTarget)}
+            className="flex flex-col items-center justify-center min-w-[44px] min-h-[44px] px-2 py-1 rounded-xl text-[10px] font-medium text-slate-400 hover:text-slate-200 transition-colors"
+            aria-label="Open navigation menu"
+            aria-expanded={isOpen}
+            aria-controls="mobile-navigation-drawer"
+          >
+            <Menu size={18} />
+            <span className="mt-0.5">Menu</span>
+          </button>
+        </nav>
       </div>
     </div>
   );
 }
+
+ResponsiveNav.displayName = "ResponsiveNav";

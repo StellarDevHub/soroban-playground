@@ -35,9 +35,9 @@ pub enum Sport {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    Home,  // 0
-    Draw,  // 1
-    Away,  // 2
+    Home, // 0
+    Draw, // 1
+    Away, // 2
 }
 
 #[contracttype]
@@ -85,4 +85,14 @@ pub struct BetPosition {
     pub stake: i128,
     pub odds_bp: u32, // odds locked at bet time
     pub placed_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    Paused,
+    MarketCount,
+    Market(u32),
+    Position(u32, Address),
 }

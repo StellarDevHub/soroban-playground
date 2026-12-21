@@ -7,7 +7,7 @@ const CONTRACT_ID_RE = /^C[A-Z0-9]{55}$/;
 
 export default function WarrantyManagementPage() {
   const [contractId, setContractId] = useState(
-    process.env.NEXT_PUBLIC_WARRANTY_CONTRACT_ID?.trim() ?? ""
+    process.env.NEXT_PUBLIC_WARRANTY_CONTRACT_ID?.trim() ?? "",
   );
   const [walletAddress, setWalletAddress] = useState("");
   const [inputContract, setInputContract] = useState(contractId);
@@ -25,13 +25,16 @@ export default function WarrantyManagementPage() {
   }
 
   return (
-    <main className="min-h-screen bg-gray-950 text-white p-4 md:p-8">
+    <section className="min-h-screen bg-gray-950 text-white p-4 md:p-8">
       <div className="max-w-2xl mx-auto space-y-6">
         {/* Header */}
         <header>
-          <h1 className="text-2xl font-bold text-white">🛡️ Warranty Management</h1>
+          <h1 className="text-2xl font-bold text-white">
+            🛡️ Warranty Management
+          </h1>
           <p className="text-sm text-gray-400 mt-1">
-            Decentralized warranty registration, issuance, and automated claims on Stellar Soroban.
+            Decentralized warranty registration, issuance, and automated claims
+            on Stellar Soroban.
           </p>
         </header>
 
@@ -43,7 +46,10 @@ export default function WarrantyManagementPage() {
           <h2 className="text-sm font-semibold text-gray-200">Connection</h2>
           <div className="space-y-2">
             <div>
-              <label htmlFor="wm-contract-id" className="block text-xs text-gray-400 mb-1">
+              <label
+                htmlFor="wm-contract-id"
+                className="block text-xs text-gray-400 mb-1"
+              >
                 Contract ID
               </label>
               <input
@@ -52,16 +58,25 @@ export default function WarrantyManagementPage() {
                 onChange={(e) => setInputContract(e.target.value)}
                 placeholder="C…"
                 className="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500"
-                aria-describedby={contractError ? "wm-contract-error" : undefined}
+                aria-describedby={
+                  contractError ? "wm-contract-error" : undefined
+                }
               />
               {contractError && (
-                <p id="wm-contract-error" className="text-xs text-red-400 mt-1" role="alert">
+                <p
+                  id="wm-contract-error"
+                  className="text-xs text-red-400 mt-1"
+                  role="alert"
+                >
                   {contractError}
                 </p>
               )}
             </div>
             <div>
-              <label htmlFor="wm-wallet" className="block text-xs text-gray-400 mb-1">
+              <label
+                htmlFor="wm-wallet"
+                className="block text-xs text-gray-400 mb-1"
+              >
                 Wallet Address (needed for write operations)
               </label>
               <input
@@ -93,6 +108,6 @@ export default function WarrantyManagementPage() {
           </p>
         )}
       </div>
-    </main>
+    </section>
   );
 }

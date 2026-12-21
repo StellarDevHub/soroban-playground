@@ -2,18 +2,23 @@
 // SPDX-License-Identifier: MIT
 
 import { jest } from '@jest/globals';
+import crypto from 'crypto';
 import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
 import fs from 'fs/promises';
 import path from 'path';
 
-let testDb = null;
+let mockDb = null;
 
 // Mock the SQLite connection to use a clean in-memory database during tests
-jest.unstable_mockModule('../src/database/connection.js', () => ({
+jest.mock('../src/database/connection.js', () => ({
   initializeDatabase: async () => {
-    if (testDb) return testDb;
-    testDb = await open({
+    const sqlite3 = require('sqlite3');
+    const { open } = require('sqlite');
+    const fs = require('fs/promises');
+    const path = require('path');
+    if (mockDb) return mockDb;
+    mockDb = await open({
       filename: ':memory:',
       driver: sqlite3.Database,
     });
@@ -21,36 +26,41 @@ jest.unstable_mockModule('../src/database/connection.js', () => ({
     // Read and execute database schema on the in-memory instance
     const schemaPath = path.resolve(process.cwd(), 'src/database/schema.sql');
     const schema = await fs.readFile(schemaPath, 'utf-8');
-    await testDb.exec(schema);
+    await mockDb.exec(schema);
 
     // FIX: Inject the unique constraint index needed for ON CONFLICT in trackUsage()
-    await testDb.exec(
+    await mockDb.exec(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_rate_limit_usage_unique_test ON rate_limit_usage(api_key_id, endpoint, window_start, window_end);'
     );
 
-    return testDb;
+    return mockDb;
   },
   getDatabase: () => {
-    if (!testDb) {
+    if (!mockDb) {
       throw new Error(
         'Database not initialized. Call initializeDatabase() first.'
       );
     }
-    return testDb;
+    return mockDb;
   },
   closeDatabase: async () => {
-    if (testDb) {
-      await testDb.close();
-      testDb = null;
+    if (mockDb) {
+      await mockDb.close();
+      mockDb = null;
     }
   },
 }));
 
 // Import connection utilities and ApiKeyService after mocking connection.js
-const { initializeDatabase, closeDatabase } =
-  await import('../src/database/connection.js');
-const { default: apiKeyService } =
-  await import('../src/services/apiKeyService.js');
+const {
+  initializeDatabase,
+  closeDatabase,
+} = require('../src/database/connection.js');
+const {
+  default: apiKeyService,
+  API_KEY_SCOPES,
+} = require('../src/services/apiKeyService.js');
+const { requireApiKeyScope } = require('../src/middleware/apiKeyScope.js');
 
 describe('ApiKeyService (Auth Service)', () => {
   beforeAll(async () => {
@@ -63,13 +73,13 @@ describe('ApiKeyService (Auth Service)', () => {
 
   beforeEach(async () => {
     // Reset test database tables to ensure clean, isolated test runs
-    await testDb.run('DELETE FROM rate_limit_usage');
-    await testDb.run('DELETE FROM audit_log');
-    await testDb.run('DELETE FROM api_keys');
+    await mockDb.run('DELETE FROM rate_limit_usage');
+    await mockDb.run('DELETE FROM audit_log');
+    await mockDb.run('DELETE FROM api_keys');
 
     // Re-populate default tier limits
-    await testDb.run('DELETE FROM tier_limits');
-    await testDb.run(`
+    await mockDb.run('DELETE FROM tier_limits');
+    await mockDb.run(`
       INSERT INTO tier_limits (tier, requests_per_minute, requests_per_hour, requests_per_day, burst_limit)
       VALUES
         ('free', 10, 100, 1000, 20),
@@ -104,7 +114,7 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(keyData).toHaveProperty('createdAt');
 
       // Verify database record
-      const dbRow = await testDb.get('SELECT * FROM api_keys WHERE id = ?', [
+      const dbRow = await mockDb.get('SELECT * FROM api_keys WHERE id = ?', [
         keyData.id,
       ]);
       expect(dbRow).toBeTruthy();
@@ -116,7 +126,7 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(dbRow.status).toBe('active');
 
       // Verify audit log entry
-      const auditRow = await testDb.get(
+      const auditRow = await mockDb.get(
         'SELECT * FROM audit_log WHERE api_key_id = ? AND action = ?',
         [keyData.id, 'key_generated']
       );
@@ -136,10 +146,56 @@ describe('ApiKeyService (Auth Service)', () => {
 
       expect(keyData.tier).toBe('free');
 
-      const dbRow = await testDb.get('SELECT * FROM api_keys WHERE id = ?', [
+      const dbRow = await mockDb.get('SELECT * FROM api_keys WHERE id = ?', [
         keyData.id,
       ]);
       expect(dbRow.tier).toBe('free');
+    });
+
+    it('stores only a SHA-256 digest and never persists the raw key', async () => {
+      const keyData = await apiKeyService.generateKey({
+        name: 'Hash Only Key',
+        userId: 77,
+      });
+
+      const dbRow = await mockDb.get('SELECT * FROM api_keys WHERE id = ?', [
+        keyData.id,
+      ]);
+      const columns = await mockDb.all('PRAGMA table_info(api_keys)');
+      const columnNames = columns.map((column) => column.name);
+      const auditRows = await mockDb.all('SELECT metadata FROM audit_log');
+
+      expect(dbRow.key_hash).toBe(
+        crypto.createHash('sha256').update(keyData.key).digest('hex')
+      );
+      expect(columnNames).not.toContain('encrypted_key');
+      expect(columnNames).not.toContain('key');
+      expect(JSON.stringify(dbRow)).not.toContain(keyData.key);
+      expect(JSON.stringify(auditRows)).not.toContain(keyData.key);
+    });
+
+    it('stores normalized scopes and rejects unknown scopes', async () => {
+      const keyData = await apiKeyService.generateKey({
+        name: 'Scoped Key',
+        userId: 12,
+        scopes: ['contracts:read', 'contracts:read'],
+      });
+
+      expect(keyData.scopes).toEqual(['contracts:read']);
+
+      const dbRow = await mockDb.get(
+        'SELECT scopes FROM api_keys WHERE id = ?',
+        [keyData.id]
+      );
+      expect(JSON.parse(dbRow.scopes)).toEqual(['contracts:read']);
+
+      await expect(
+        apiKeyService.generateKey({
+          name: 'Bad Scopes',
+          userId: 12,
+          scopes: ['contracts:delete'],
+        })
+      ).rejects.toThrow(/Invalid API key scope/);
     });
   });
 
@@ -171,6 +227,7 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(validation1).toBeTruthy();
       expect(validation1.id).toBe(keyData.id);
       expect(validation1.tier).toBe('standard');
+      expect(validation1.scopes).toEqual(API_KEY_SCOPES);
       expect(validation1.limits).toEqual({
         requestsPerMinute: 100,
         requestsPerHour: 1000,
@@ -180,7 +237,7 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(validation1.usageCount).toBe(1);
 
       // Check database update
-      let dbRow = await testDb.get(
+      let dbRow = await mockDb.get(
         'SELECT usage_count, last_used_at FROM api_keys WHERE id = ?',
         [keyData.id]
       );
@@ -191,7 +248,7 @@ describe('ApiKeyService (Auth Service)', () => {
       const validation2 = await apiKeyService.validateKey(keyData.key);
       expect(validation2.usageCount).toBe(2);
 
-      dbRow = await testDb.get(
+      dbRow = await mockDb.get(
         'SELECT usage_count FROM api_keys WHERE id = ?',
         [keyData.id]
       );
@@ -212,14 +269,14 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(validation).toBeNull();
 
       // Verify status has updated to 'expired'
-      const dbRow = await testDb.get(
+      const dbRow = await mockDb.get(
         'SELECT status FROM api_keys WHERE id = ?',
         [keyData.id]
       );
       expect(dbRow.status).toBe('expired');
 
       // Verify revocation was logged to audit
-      const auditRow = await testDb.get(
+      const auditRow = await mockDb.get(
         'SELECT * FROM audit_log WHERE api_key_id = ? AND action = ?',
         [keyData.id, 'key_revoked']
       );
@@ -271,7 +328,7 @@ describe('ApiKeyService (Auth Service)', () => {
         userId: 1,
       });
       // Adjust created_at to ensure distinct ordering
-      await testDb.run(
+      await mockDb.run(
         "UPDATE api_keys SET created_at = datetime('now', '-2 seconds') WHERE id = ?",
         [key1.id]
       );
@@ -314,7 +371,7 @@ describe('ApiKeyService (Auth Service)', () => {
         name: 'Key 1',
         userId: 2,
       });
-      await testDb.run(
+      await mockDb.run(
         "UPDATE api_keys SET created_at = datetime('now', '-3 seconds') WHERE id = ?",
         [key1.id]
       );
@@ -323,7 +380,7 @@ describe('ApiKeyService (Auth Service)', () => {
         name: 'Key 2',
         userId: 2,
       });
-      await testDb.run(
+      await mockDb.run(
         "UPDATE api_keys SET created_at = datetime('now', '-2 seconds') WHERE id = ?",
         [key2.id]
       );
@@ -358,7 +415,7 @@ describe('ApiKeyService (Auth Service)', () => {
       await apiKeyService.revokeKey(keyData.id, 'expired');
 
       // Check status updated
-      const dbRow = await testDb.get(
+      const dbRow = await mockDb.get(
         'SELECT status, updated_at FROM api_keys WHERE id = ?',
         [keyData.id]
       );
@@ -366,7 +423,7 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(dbRow.updated_at).not.toBeNull();
 
       // Check audit log
-      const auditRow = await testDb.get(
+      const auditRow = await mockDb.get(
         'SELECT * FROM audit_log WHERE api_key_id = ? AND action = ?',
         [keyData.id, 'key_revoked']
       );
@@ -382,7 +439,7 @@ describe('ApiKeyService (Auth Service)', () => {
 
       await apiKeyService.revokeKey(keyData.id);
 
-      const dbRow = await testDb.get(
+      const dbRow = await mockDb.get(
         'SELECT status FROM api_keys WHERE id = ?',
         [keyData.id]
       );
@@ -419,7 +476,7 @@ describe('ApiKeyService (Auth Service)', () => {
         // First call (creates entry with request_count = 1)
         await apiKeyService.trackUsage(keyData.id, '/api/compile', 'free');
 
-        const usageRow = await testDb.get(
+        const usageRow = await mockDb.get(
           'SELECT * FROM rate_limit_usage WHERE api_key_id = ?',
           [keyData.id]
         );
@@ -431,7 +488,7 @@ describe('ApiKeyService (Auth Service)', () => {
         // Second call (hits ON CONFLICT unique index trigger and increments request_count to 2)
         await apiKeyService.trackUsage(keyData.id, '/api/compile', 'free');
 
-        const usageRowUpdated = await testDb.get(
+        const usageRowUpdated = await mockDb.get(
           'SELECT request_count FROM rate_limit_usage WHERE api_key_id = ?',
           [keyData.id]
         );
@@ -452,7 +509,7 @@ describe('ApiKeyService (Auth Service)', () => {
         metadata: { requestIp: '127.0.0.1', isSuccessful: true },
       });
 
-      const auditRow = await testDb.get(
+      const auditRow = await mockDb.get(
         'SELECT * FROM audit_log WHERE user_id = 200'
       );
       expect(auditRow).toBeTruthy();
@@ -475,19 +532,19 @@ describe('ApiKeyService (Auth Service)', () => {
 
       // Insert mock usage
       const now = new Date().toISOString();
-      await testDb.run(
+      await mockDb.run(
         `INSERT INTO rate_limit_usage (api_key_id, endpoint, request_count, window_start, window_end, tier)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [keyData.id, '/api/compile', 25, now, now, 'free']
       );
-      await testDb.run(
+      await mockDb.run(
         `INSERT INTO rate_limit_usage (api_key_id, endpoint, request_count, window_start, window_end, tier)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [keyData.id, '/api/deploy', 10, now, now, 'free']
       );
 
       // Insert mock violation
-      await testDb.run(
+      await mockDb.run(
         `INSERT INTO audit_log (api_key_id, user_id, action, metadata)
          VALUES (?, ?, ?, ?)`,
         [
@@ -516,6 +573,116 @@ describe('ApiKeyService (Auth Service)', () => {
       expect(stats.violations).toHaveLength(1);
       expect(stats.violations[0].count).toBe(1);
       expect(stats.period).toBe('7 days');
+    });
+  });
+
+  describe('rolling rotation', () => {
+    it('keeps both keys active during overlap and revokes only the predecessor', async () => {
+      const original = await apiKeyService.generateKey({
+        name: 'Rotation Source',
+        tenantId: 'public',
+        userId: 31,
+        scopes: ['contracts:read'],
+      });
+
+      const rotated = await apiKeyService.rotateKey(original.id, {
+        overlapSeconds: 600,
+        tenantId: 'public',
+      });
+
+      expect(rotated.key).toMatch(/^sk_[a-f0-9]{64}$/);
+      expect(rotated.rotation.previousKeyId).toBe(original.id);
+      expect(rotated.rotation.groupId).toBeTruthy();
+
+      const originalRow = await mockDb.get(
+        'SELECT * FROM api_keys WHERE id = ?',
+        [original.id]
+      );
+      const successorRow = await mockDb.get(
+        'SELECT * FROM api_keys WHERE id = ?',
+        [rotated.id]
+      );
+
+      expect(originalRow.status).toBe('active');
+      expect(successorRow.status).toBe('active');
+      expect(originalRow.rotation_group_id).toBe(
+        successorRow.rotation_group_id
+      );
+      expect(originalRow.rotation_role).toBe('predecessor');
+      expect(successorRow.rotation_role).toBe('successor');
+      expect(JSON.parse(successorRow.scopes)).toEqual(['contracts:read']);
+      expect(
+        new Date(originalRow.rotation_cutoff_at).getTime()
+      ).toBeGreaterThan(Date.now());
+
+      expect(await apiKeyService.validateKey(original.key)).toBeTruthy();
+      expect(await apiKeyService.validateKey(rotated.key)).toBeTruthy();
+
+      await expect(
+        apiKeyService.generateKey({
+          name: 'Third Rotation Key',
+          userId: 31,
+          rotationGroupId: rotated.rotation.groupId,
+        })
+      ).rejects.toThrow(/two active API keys/);
+
+      const result = await apiKeyService.completeRotation(
+        rotated.rotation.groupId,
+        { tenantId: 'public' }
+      );
+      expect(result.revoked).toBe(1);
+      expect(await apiKeyService.validateKey(original.key)).toBeNull();
+
+      const successorValidation = await apiKeyService.validateKey(rotated.key);
+      expect(successorValidation).toBeTruthy();
+      expect(successorValidation.rotationRole).toBe('successor');
+    });
+  });
+
+  describe('requireApiKeyScope', () => {
+    it('does not block callers that do not use an API key', async () => {
+      const next = jest.fn();
+      await requireApiKeyScope('contracts:deploy')(
+        { headers: {}, query: {} },
+        {},
+        next
+      );
+      expect(next).toHaveBeenCalledWith();
+    });
+
+    it('rejects a valid API key that lacks the required scope', async () => {
+      const keyData = await apiKeyService.generateKey({
+        name: 'Read Only Key',
+        userId: 41,
+        scopes: ['contracts:read'],
+      });
+      const next = jest.fn();
+
+      await requireApiKeyScope('contracts:deploy')(
+        { headers: { 'x-api-key': keyData.key }, query: {} },
+        {},
+        next
+      );
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(next.mock.calls[0][0]).toMatchObject({ statusCode: 403 });
+    });
+
+    it('allows a key that has the required scope', async () => {
+      const keyData = await apiKeyService.generateKey({
+        name: 'Deploy Key',
+        userId: 42,
+        scopes: ['contracts:deploy'],
+      });
+      const next = jest.fn();
+
+      await requireApiKeyScope('contracts:deploy')(
+        { headers: { 'x-api-key': keyData.key }, query: {} },
+        {},
+        next
+      );
+
+      expect(next).toHaveBeenCalledWith();
     });
   });
 });

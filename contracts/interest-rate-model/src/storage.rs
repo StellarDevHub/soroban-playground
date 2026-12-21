@@ -3,7 +3,7 @@
 
 use soroban_sdk::{Address, Env, Vec};
 
-use crate::types::{DataKey, InterestRateConfig, RateSnapshot, RateTier};
+use crate::types::{DataKey, InterestRateConfig, PendingConfig, RateSnapshot, RateTier};
 
 // ── Initialization & Admin ─────────────────────────────────────────────────
 
@@ -33,6 +33,18 @@ pub fn set_config(env: &Env, config: &InterestRateConfig) {
     env.storage().instance().set(&DataKey::Config, config);
 }
 
+pub fn get_pending_config(env: &Env) -> Option<PendingConfig> {
+    env.storage().instance().get(&DataKey::PendingConfig)
+}
+
+pub fn set_pending_config(env: &Env, pending: &PendingConfig) {
+    env.storage().instance().set(&DataKey::PendingConfig, pending);
+}
+
+pub fn clear_pending_config(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingConfig);
+}
+
 // ── Tiers (for tiered rate models) ─────────────────────────────────────────
 
 pub fn get_tier_count(env: &Env) -> u32 {
@@ -53,8 +65,8 @@ pub fn get_tier(env: &Env, index: u32) -> Option<RateTier> {
         .instance()
         .get(&key)
         .unwrap_or_else(|| Vec::new(env));
-    if (index as usize) < tiers.len() {
-        tiers.get(index as usize)
+    if index < tiers.len() {
+        tiers.get(index)
     } else {
         None
     }

@@ -72,21 +72,28 @@ interface LotteryDashboardProps {
 
 const DEFAULT_API =
   process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ??
-  (process.env.NEXT_PUBLIC_BACKEND_URL || "https://soroban-playground.onrender.com");
+  (process.env.NEXT_PUBLIC_BACKEND_URL ||
+    "https://soroban-playground.onrender.com");
 
 function statusColor(status: LotteryRound["status"]) {
   switch (status) {
-    case "Open": return "text-green-500 bg-green-50 dark:bg-green-900/20";
-    case "Completed": return "text-blue-500 bg-blue-50 dark:bg-blue-900/20";
-    case "Cancelled": return "text-red-500 bg-red-50 dark:bg-red-900/20";
+    case "Open":
+      return "text-green-500 bg-green-50 dark:bg-green-900/20";
+    case "Completed":
+      return "text-blue-500 bg-blue-50 dark:bg-blue-900/20";
+    case "Cancelled":
+      return "text-red-500 bg-red-50 dark:bg-red-900/20";
   }
 }
 
 function StatusIcon({ status }: { status: LotteryRound["status"] }) {
   switch (status) {
-    case "Open": return <PlayCircle className="w-4 h-4 text-green-500" />;
-    case "Completed": return <CheckCircle2 className="w-4 h-4 text-blue-500" />;
-    case "Cancelled": return <XCircle className="w-4 h-4 text-red-500" />;
+    case "Open":
+      return <PlayCircle className="w-4 h-4 text-green-500" />;
+    case "Completed":
+      return <CheckCircle2 className="w-4 h-4 text-blue-500" />;
+    case "Cancelled":
+      return <XCircle className="w-4 h-4 text-red-500" />;
   }
 }
 
@@ -105,7 +112,11 @@ function timeLeft(endTime: number): string {
 // Component
 // ---------------------------------------------------------------------------
 
-export default function LotteryDashboard({ contractId, walletAddress, apiBase = DEFAULT_API }: LotteryDashboardProps) {
+export default function LotteryDashboard({
+  contractId,
+  walletAddress,
+  apiBase = DEFAULT_API,
+}: LotteryDashboardProps) {
   const [tab, setTab] = useState<"rounds" | "create" | "analytics">("rounds");
   const [rounds, setRounds] = useState<LotteryRound[]>([]);
   const [analytics, setAnalytics] = useState<LotteryAnalytics | null>(null);
@@ -135,14 +146,21 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
   // API calls
   // ---------------------------------------------------------------------------
 
-  const apiCall = useCallback(async (path: string, method = "GET", body?: object) => {
-    const opts: RequestInit = { method, headers: { "Content-Type": "application/json" } };
-    if (body) opts.body = JSON.stringify(body);
-    const res = await fetch(`${apiBase}/api/lottery${path}`, opts);
-    const json = await res.json();
-    if (!res.ok || !json.success) throw new Error(json.message ?? "Request failed");
-    return json;
-  }, [apiBase]);
+  const apiCall = useCallback(
+    async (path: string, method = "GET", body?: object) => {
+      const opts: RequestInit = {
+        method,
+        headers: { "Content-Type": "application/json" },
+      };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(`${apiBase}/api/lottery${path}`, opts);
+      const json = await res.json();
+      if (!res.ok || !json.success)
+        throw new Error(json.message ?? "Request failed");
+      return json;
+    },
+    [apiBase],
+  );
 
   const loadStatus = useCallback(async () => {
     try {
@@ -184,7 +202,9 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
   useEffect(() => {
     refresh();
     timerRef.current = setInterval(refresh, 10_000);
-    return () => { if (timerRef.current) clearInterval(timerRef.current); };
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
   }, [refresh]);
 
   // ---------------------------------------------------------------------------
@@ -199,7 +219,10 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
   async function handleInit() {
     setError(null);
     try {
-      await apiCall("/initialize", "POST", { admin: initAdmin, ticketPriceStroops: parseInt(initPrice, 10) });
+      await apiCall("/initialize", "POST", {
+        admin: initAdmin,
+        ticketPriceStroops: parseInt(initPrice, 10),
+      });
       flash("Contract initialized");
       await refresh();
     } catch (e: unknown) {
@@ -210,7 +233,10 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
   async function handleCreateRound() {
     setError(null);
     try {
-      await apiCall("/rounds", "POST", { caller: callerAddr, durationSecs: parseInt(durationSecs, 10) });
+      await apiCall("/rounds", "POST", {
+        caller: callerAddr,
+        durationSecs: parseInt(durationSecs, 10),
+      });
       flash("Round started");
       setTab("rounds");
       await refresh();
@@ -221,10 +247,15 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
 
   async function handleBuyTicket(roundId: number) {
     const buyer = buyerAddr[roundId] ?? walletAddress ?? "";
-    if (!buyer) { setError("Enter a buyer address"); return; }
+    if (!buyer) {
+      setError("Enter a buyer address");
+      return;
+    }
     setError(null);
     try {
-      const r = await apiCall(`/rounds/${roundId}/buy-ticket`, "POST", { buyer });
+      const r = await apiCall(`/rounds/${roundId}/buy-ticket`, "POST", {
+        buyer,
+      });
       flash(`Ticket #${r.data.ticketId} purchased for round ${roundId}`);
       await refresh();
     } catch (e: unknown) {
@@ -234,11 +265,18 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
 
   async function handleDrawWinner(roundId: number) {
     const caller = actionCaller[roundId] ?? callerAddr;
-    if (!caller) { setError("Enter admin address"); return; }
+    if (!caller) {
+      setError("Enter admin address");
+      return;
+    }
     setError(null);
     try {
-      const r = await apiCall(`/rounds/${roundId}/draw-winner`, "POST", { caller });
-      flash(`Winner drawn: ${r.data.winner} (ticket #${r.data.winnerTicketId})`);
+      const r = await apiCall(`/rounds/${roundId}/draw-winner`, "POST", {
+        caller,
+      });
+      flash(
+        `Winner drawn: ${r.data.winner} (ticket #${r.data.winnerTicketId})`,
+      );
       await refresh();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Draw winner failed");
@@ -247,10 +285,15 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
 
   async function handleClaimPrize(roundId: number) {
     const claimant = actionCaller[roundId] ?? walletAddress ?? "";
-    if (!claimant) { setError("Enter claimant address"); return; }
+    if (!claimant) {
+      setError("Enter claimant address");
+      return;
+    }
     setError(null);
     try {
-      const r = await apiCall(`/rounds/${roundId}/claim-prize`, "POST", { claimant });
+      const r = await apiCall(`/rounds/${roundId}/claim-prize`, "POST", {
+        claimant,
+      });
       flash(`Prize of ${r.data.prizeXlm} XLM claimed by ${claimant}`);
       await refresh();
     } catch (e: unknown) {
@@ -260,7 +303,10 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
 
   async function handleCancelRound(roundId: number) {
     const caller = actionCaller[roundId] ?? callerAddr;
-    if (!caller) { setError("Enter admin address"); return; }
+    if (!caller) {
+      setError("Enter admin address");
+      return;
+    }
     setError(null);
     try {
       await apiCall(`/rounds/${roundId}/cancel`, "POST", { caller });
@@ -273,7 +319,10 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
 
   async function handleTogglePause() {
     const caller = callerAddr;
-    if (!caller) { setError("Enter admin address"); return; }
+    if (!caller) {
+      setError("Enter admin address");
+      return;
+    }
     setError(null);
     try {
       const endpoint = status?.paused ? "/unpause" : "/pause";
@@ -303,16 +352,34 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
         >
           <div className="flex items-center gap-3">
             <StatusIcon status={round.status} />
-            <span className="font-semibold text-slate-900 dark:text-white">Round #{round.id}</span>
-            <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${statusColor(round.status)}`}>
+            <span className="font-semibold text-slate-900 dark:text-white">
+              Round #{round.id}
+            </span>
+            <span
+              className={`text-xs font-medium px-2 py-0.5 rounded-full ${statusColor(round.status)}`}
+            >
               {round.status}
             </span>
           </div>
           <div className="flex items-center gap-4 text-sm text-slate-500">
-            <span className="flex items-center gap-1"><Ticket className="w-3.5 h-3.5" />{round.totalTickets}</span>
-            <span className="flex items-center gap-1"><Coins className="w-3.5 h-3.5" />{round.prizePoolXlm} XLM</span>
-            {round.status === "Open" && <span className="text-amber-500 font-mono text-xs">{timeLeft(round.endTime)}</span>}
-            {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            <span className="flex items-center gap-1">
+              <Ticket className="w-3.5 h-3.5" />
+              {round.totalTickets}
+            </span>
+            <span className="flex items-center gap-1">
+              <Coins className="w-3.5 h-3.5" />
+              {round.prizePoolXlm} XLM
+            </span>
+            {round.status === "Open" && (
+              <span className="text-amber-500 font-mono text-xs">
+                {timeLeft(round.endTime)}
+              </span>
+            )}
+            {isExpanded ? (
+              <ChevronUp className="w-4 h-4" />
+            ) : (
+              <ChevronDown className="w-4 h-4" />
+            )}
           </div>
         </button>
 
@@ -325,7 +392,9 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
               </div>
               <div className="p-2 bg-slate-50 dark:bg-slate-800 rounded">
                 <div className="text-slate-500 text-xs mb-1">Prize Pool</div>
-                <div className="font-semibold text-green-600">{round.prizePoolXlm} XLM</div>
+                <div className="font-semibold text-green-600">
+                  {round.prizePoolXlm} XLM
+                </div>
               </div>
               <div className="p-2 bg-slate-50 dark:bg-slate-800 rounded">
                 <div className="text-slate-500 text-xs mb-1">Tickets Sold</div>
@@ -341,10 +410,20 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
               <div className="flex items-center gap-2 p-3 bg-amber-50 dark:bg-amber-900/20 rounded-lg border border-amber-200 dark:border-amber-800">
                 <Trophy className="w-4 h-4 text-amber-500 shrink-0" />
                 <div className="text-sm">
-                  <span className="font-semibold text-amber-700 dark:text-amber-300">Winner: </span>
-                  <span className="font-mono text-xs break-all">{round.winner}</span>
-                  <span className="ml-2 text-amber-600">(ticket #{round.winnerTicketId})</span>
-                  {round.claimed && <span className="ml-2 text-green-600 font-semibold">• Claimed</span>}
+                  <span className="font-semibold text-amber-700 dark:text-amber-300">
+                    Winner:{" "}
+                  </span>
+                  <span className="font-mono text-xs break-all">
+                    {round.winner}
+                  </span>
+                  <span className="ml-2 text-amber-600">
+                    (ticket #{round.winnerTicketId})
+                  </span>
+                  {round.claimed && (
+                    <span className="ml-2 text-green-600 font-semibold">
+                      • Claimed
+                    </span>
+                  )}
                 </div>
               </div>
             )}
@@ -358,7 +437,9 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
               className="w-full text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
               placeholder="Admin/caller address"
               value={actionCaller[round.id] ?? ""}
-              onChange={e => setActionCaller(c => ({ ...c, [round.id]: e.target.value }))}
+              onChange={(e) =>
+                setActionCaller((c) => ({ ...c, [round.id]: e.target.value }))
+              }
             />
 
             <div className="flex flex-wrap gap-2">
@@ -369,7 +450,12 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
                       className="flex-1 text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
                       placeholder="Buyer address"
                       value={buyerAddr[round.id] ?? walletAddress ?? ""}
-                      onChange={e => setBuyerAddr(b => ({ ...b, [round.id]: e.target.value }))}
+                      onChange={(e) =>
+                        setBuyerAddr((b) => ({
+                          ...b,
+                          [round.id]: e.target.value,
+                        }))
+                      }
                     />
                     <button
                       onClick={() => handleBuyTicket(round.id)}
@@ -423,25 +509,40 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
             <Trophy className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
           </div>
           <div>
-            <h2 className="text-2xl font-bold text-slate-900 dark:text-white">Lottery</h2>
+            <h2 className="text-2xl font-bold text-slate-900 dark:text-white">
+              Lottery
+            </h2>
             {contractId && (
-              <p className="text-xs text-slate-400 font-mono">{contractId.slice(0, 12)}…{contractId.slice(-6)}</p>
+              <p className="text-xs text-slate-400 font-mono">
+                {contractId.slice(0, 12)}…{contractId.slice(-6)}
+              </p>
             )}
           </div>
         </div>
         <div className="flex items-center gap-2">
           {status && (
-            <span className={`flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-full ${status.paused ? "bg-red-50 text-red-600 dark:bg-red-900/20" : "bg-green-50 text-green-600 dark:bg-green-900/20"}`}>
-              {status.paused ? <Lock className="w-3 h-3" /> : <Activity className="w-3 h-3" />}
+            <span
+              className={`flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-full ${status.paused ? "bg-red-50 text-red-600 dark:bg-red-900/20" : "bg-green-50 text-green-600 dark:bg-green-900/20"}`}
+            >
+              {status.paused ? (
+                <Lock className="w-3 h-3" />
+              ) : (
+                <Activity className="w-3 h-3" />
+              )}
               {status.paused ? "Paused" : "Active"}
             </span>
           )}
           <button
             onClick={refresh}
+            aria-label="Refresh lottery data"
             disabled={isLoading}
             className="p-2 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
           >
-            {isLoading ? <Loader2 className="w-4 h-4 animate-spin text-slate-400" /> : <RefreshCw className="w-4 h-4 text-slate-400" />}
+            {isLoading ? (
+              <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
+            ) : (
+              <RefreshCw className="w-4 h-4 text-slate-400" />
+            )}
           </button>
         </div>
       </div>
@@ -463,20 +564,22 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
       {/* Not initialized */}
       {!status?.initialized && (
         <div className="mb-6 p-4 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg space-y-3">
-          <p className="text-sm font-medium text-slate-600 dark:text-slate-400">Initialize Contract</p>
+          <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
+            Initialize Contract
+          </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <input
               className="text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
               placeholder="Admin address"
               value={initAdmin}
-              onChange={e => setInitAdmin(e.target.value)}
+              onChange={(e) => setInitAdmin(e.target.value)}
             />
             <input
               type="number"
               className="text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
               placeholder="Ticket price (stroops)"
               value={initPrice}
-              onChange={e => setInitPrice(e.target.value)}
+              onChange={(e) => setInitPrice(e.target.value)}
             />
           </div>
           <button
@@ -492,13 +595,17 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
       {status?.initialized && (
         <>
           <div className="flex gap-1 mb-6 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg w-fit">
-            {(["rounds", "create", "analytics"] as const).map(t => (
+            {(["rounds", "create", "analytics"] as const).map((t) => (
               <button
                 key={t}
                 onClick={() => setTab(t)}
                 className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${tab === t ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm" : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"}`}
               >
-                {t === "rounds" ? "Rounds" : t === "create" ? "New Round" : "Analytics"}
+                {t === "rounds"
+                  ? "Rounds"
+                  : t === "create"
+                    ? "New Round"
+                    : "Analytics"}
               </button>
             ))}
           </div>
@@ -512,13 +619,17 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
                   className="flex-1 min-w-[180px] text-sm px-3 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
                   placeholder="Admin address (for pause/unpause)"
                   value={callerAddr}
-                  onChange={e => setCallerAddr(e.target.value)}
+                  onChange={(e) => setCallerAddr(e.target.value)}
                 />
                 <button
                   onClick={handleTogglePause}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${status.paused ? "bg-green-600 hover:bg-green-700 text-white" : "bg-orange-500 hover:bg-orange-600 text-white"}`}
                 >
-                  {status.paused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
+                  {status.paused ? (
+                    <PlayCircle className="w-3.5 h-3.5" />
+                  ) : (
+                    <PauseCircle className="w-3.5 h-3.5" />
+                  )}
                   {status.paused ? "Unpause" : "Pause"}
                 </button>
               </div>
@@ -529,7 +640,7 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
                   <p>No rounds yet. Start one from the "New Round" tab.</p>
                 </div>
               ) : (
-                rounds.map(r => <RoundCard key={r.id} round={r} />)
+                rounds.map((r) => <RoundCard key={r.id} round={r} />)
               )}
             </div>
           )}
@@ -538,27 +649,38 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
           {tab === "create" && (
             <div className="space-y-4 max-w-md">
               <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Admin address</label>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Admin address
+                </label>
                 <input
                   className="w-full text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
                   placeholder="Admin wallet address"
                   value={callerAddr}
-                  onChange={e => setCallerAddr(e.target.value)}
+                  onChange={(e) => setCallerAddr(e.target.value)}
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">Duration (seconds)</label>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Duration (seconds)
+                </label>
                 <input
                   type="number"
                   className="w-full text-sm px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400"
                   placeholder="3600"
                   value={durationSecs}
-                  onChange={e => setDurationSecs(e.target.value)}
+                  onChange={(e) => setDurationSecs(e.target.value)}
                 />
-                <p className="text-xs text-slate-400 mt-1">{Math.floor(parseInt(durationSecs, 10) / 3600)}h {Math.floor((parseInt(durationSecs, 10) % 3600) / 60)}m</p>
+                <p className="text-xs text-slate-400 mt-1">
+                  {Math.floor(parseInt(durationSecs, 10) / 3600)}h{" "}
+                  {Math.floor((parseInt(durationSecs, 10) % 3600) / 60)}m
+                </p>
               </div>
               <div className="p-3 bg-slate-50 dark:bg-slate-800 rounded-lg text-sm text-slate-600 dark:text-slate-400">
-                Ticket price: <span className="font-semibold">{status.ticketPriceXlm} XLM</span> ({status.ticketPriceStroops} stroops)
+                Ticket price:{" "}
+                <span className="font-semibold">
+                  {status.ticketPriceXlm} XLM
+                </span>{" "}
+                ({status.ticketPriceStroops} stroops)
               </div>
               <button
                 onClick={handleCreateRound}
@@ -574,50 +696,101 @@ export default function LotteryDashboard({ contractId, walletAddress, apiBase = 
             <div className="space-y-6">
               <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
                 {[
-                  { label: "Total Rounds", value: analytics.totalRounds, color: "text-slate-900 dark:text-white" },
-                  { label: "Completed", value: analytics.completedRounds, color: "text-blue-600" },
-                  { label: "Cancelled", value: analytics.cancelledRounds, color: "text-red-500" },
-                  { label: "Tickets Sold", value: analytics.totalTicketsSold.toLocaleString(), color: "text-indigo-600" },
-                  { label: "Total Prize Pool", value: `${analytics.totalPrizePoolXlm} XLM`, color: "text-green-600" },
-                  { label: "Prizes Claimed", value: `${analytics.totalPrizesClaimedXlm} XLM`, color: "text-amber-600" },
+                  {
+                    label: "Total Rounds",
+                    value: analytics.totalRounds,
+                    color: "text-slate-900 dark:text-white",
+                  },
+                  {
+                    label: "Completed",
+                    value: analytics.completedRounds,
+                    color: "text-blue-600",
+                  },
+                  {
+                    label: "Cancelled",
+                    value: analytics.cancelledRounds,
+                    color: "text-red-500",
+                  },
+                  {
+                    label: "Tickets Sold",
+                    value: analytics.totalTicketsSold.toLocaleString(),
+                    color: "text-indigo-600",
+                  },
+                  {
+                    label: "Total Prize Pool",
+                    value: `${analytics.totalPrizePoolXlm} XLM`,
+                    color: "text-green-600",
+                  },
+                  {
+                    label: "Prizes Claimed",
+                    value: `${analytics.totalPrizesClaimedXlm} XLM`,
+                    color: "text-amber-600",
+                  },
                 ].map(({ label, value, color }) => (
-                  <div key={label} className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded-lg border border-slate-100 dark:border-slate-700">
-                    <div className="text-xs text-slate-500 uppercase tracking-wider mb-1">{label}</div>
-                    <div className={`text-2xl font-bold font-mono ${color}`}>{value}</div>
+                  <div
+                    key={label}
+                    className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded-lg border border-slate-100 dark:border-slate-700"
+                  >
+                    <div className="text-xs text-slate-500 uppercase tracking-wider mb-1">
+                      {label}
+                    </div>
+                    <div className={`text-2xl font-bold font-mono ${color}`}>
+                      {value}
+                    </div>
                   </div>
                 ))}
               </div>
 
               {analytics.totalRounds > 0 && (
                 <div className="p-4 bg-slate-50 dark:bg-slate-800/50 rounded-lg border border-slate-100 dark:border-slate-700">
-                  <div className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">Round Outcomes</div>
+                  <div className="text-sm font-medium text-slate-700 dark:text-slate-300 mb-3">
+                    Round Outcomes
+                  </div>
                   <div className="flex gap-2 items-center h-6">
                     {analytics.completedRounds > 0 && (
                       <div
                         className="h-full bg-blue-500 rounded"
-                        style={{ width: `${(analytics.completedRounds / analytics.totalRounds) * 100}%` }}
+                        style={{
+                          width: `${(analytics.completedRounds / analytics.totalRounds) * 100}%`,
+                        }}
                         title={`Completed: ${analytics.completedRounds}`}
                       />
                     )}
                     {analytics.cancelledRounds > 0 && (
                       <div
                         className="h-full bg-red-400 rounded"
-                        style={{ width: `${(analytics.cancelledRounds / analytics.totalRounds) * 100}%` }}
+                        style={{
+                          width: `${(analytics.cancelledRounds / analytics.totalRounds) * 100}%`,
+                        }}
                         title={`Cancelled: ${analytics.cancelledRounds}`}
                       />
                     )}
-                    {(analytics.totalRounds - analytics.completedRounds - analytics.cancelledRounds) > 0 && (
+                    {analytics.totalRounds -
+                      analytics.completedRounds -
+                      analytics.cancelledRounds >
+                      0 && (
                       <div
                         className="h-full bg-green-400 rounded"
-                        style={{ width: `${((analytics.totalRounds - analytics.completedRounds - analytics.cancelledRounds) / analytics.totalRounds) * 100}%` }}
+                        style={{
+                          width: `${((analytics.totalRounds - analytics.completedRounds - analytics.cancelledRounds) / analytics.totalRounds) * 100}%`,
+                        }}
                         title="Open"
                       />
                     )}
                   </div>
                   <div className="flex gap-4 mt-2 text-xs text-slate-500">
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-blue-500 rounded-full inline-block" />Completed</span>
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-red-400 rounded-full inline-block" />Cancelled</span>
-                    <span className="flex items-center gap-1"><span className="w-2 h-2 bg-green-400 rounded-full inline-block" />Open</span>
+                    <span className="flex items-center gap-1">
+                      <span className="w-2 h-2 bg-blue-500 rounded-full inline-block" />
+                      Completed
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="w-2 h-2 bg-red-400 rounded-full inline-block" />
+                      Cancelled
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="w-2 h-2 bg-green-400 rounded-full inline-block" />
+                      Open
+                    </span>
                   </div>
                 </div>
               )}

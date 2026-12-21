@@ -1,10 +1,18 @@
 name: CI Pipeline
 
+env:
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_LTO: "true"
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
+  schedule:
+    - cron: "21 4 * * 1"
 
 jobs:
   frontend-build:
@@ -17,14 +25,41 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: "22"
+          cache: "npm"
 
       - name: Install dependencies
         run: npm ci
 
+      - name: Full Frontend Unit and Integration Tests
+        run: npm run test --workspace=frontend
+        env:
+          NODE_ENV: test
+
+      - name: Native Node regression suites
+        run: npm run test:node --workspace=frontend
+
       - name: Build Frontend
         run: npm run build --workspace=frontend --if-present
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Verify runner Chrome
+        run: google-chrome --version
+
+      - name: All-route accessibility and keyboard regression
+        run: npx playwright test --config playwright.accessibility.config.ts
+        env:
+          PLAYWRIGHT_CHANNEL: chrome
+
+      - name: Upload accessibility evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accessibility-review
+          path: |
+            accessibility-report/
+            test-results/
 
   backend-lint-test:
     name: Backend Lint & Test
@@ -36,8 +71,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: "22"
+          cache: "npm"
 
       - name: Install dependencies
         run: npm ci
@@ -48,6 +83,89 @@ jobs:
       - name: Run Backend Format Check
         run: npm run format:check --workspace=backend --if-present
 
+      - name: Run Backend Unit & Integration Tests
+        run: npx jest --config backend/jest.config.cjs backend/tests/securityHeaders.test.js backend/tests/metrics.test.js backend/tests/websocket.test.js backend/tests/websocket.heartbeat.test.js backend/tests/sorobanRpcManager.test.js backend/tests/rpcLoadBalancer.test.js backend/tests/feeEstimator.test.js backend/tests/feeEstimateRoute.test.js backend/tests/staticAnalysis.test.js backend/tests/staticAnalysisRoute.test.js backend/tests/cicd-dummy.test.js backend/tests/workspace.test.js
+        env:
+          NODE_ENV: test
+
+      - name: Run Ephemeral Quickstart Orchestrator Tests (BE-07)
+        working-directory: backend
+        run: npx jest tests/ephemeralQuickstart.integration.test.js --forceExit
+
+      - name: Run CORS & OpenAPI Tests
+        working-directory: backend
+        run: >-
+          npx jest
+          tests/corsConfig.test.js
+          tests/corsPolicy.test.js
+          tests/corsAdmin.test.js
+          tests/swagger.test.js
+          tests/zodOpenApi.test.js
+
+  security-audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          npm_config_registry: https://registry.npmjs.org/
+
+      - name: npm audit high/critical vulnerabilities
+        run: npm audit --workspaces --audit-level=high
+        continue-on-error: true
+
+      - name: Run Snyk dependency scan
+        if: ${{ env.SNYK_TOKEN != '' }}
+        uses: snyk/actions/node@master
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          command: test
+          args: --all-projects --severity-threshold=high --sarif-file-output=snyk-dependencies.sarif
+
+      - name: Upload Snyk dependency report
+        if: ${{ env.SNYK_TOKEN != '' && always() }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: snyk-dependencies.sarif
+
+      - name: Build backend container for image scan
+        if: ${{ env.SNYK_TOKEN != '' }}
+        run: docker build -t soroban-playground-backend:ci backend
+
+      - name: Run Snyk container scan
+        if: ${{ env.SNYK_TOKEN != '' }}
+        uses: snyk/actions/docker@master
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ env.SNYK_TOKEN }}
+        with:
+          image: soroban-playground-backend:ci
+          args: --severity-threshold=high --sarif-file-output=snyk-container.sarif
+
+      - name: Upload Snyk container report
+        if: ${{ env.SNYK_TOKEN != '' && always() }}
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: snyk-container.sarif
+
+  # Covers every workspace member, including the `indexer` service.
   rust-contracts:
     name: Rust / Soroban Contracts Build & Clippy
     runs-on: ubuntu-latest
@@ -59,7 +177,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32v1-none
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
@@ -67,8 +185,226 @@ jobs:
       - name: Rustfmt Check
         run: cargo fmt --all -- --check
 
+      - name: Workspace contract coverage summary
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/tmp/workspace-members.txt}"
+          cargo metadata --no-deps --format-version 1 \
+            | python3 -c "import json,sys; m=json.load(sys.stdin); names=sorted(p['name'] for p in m['packages']); print('Workspace members exercised ('+str(len(names))+'):'); print('\n'.join('- '+n for n in names))" \
+            | tee "$summary"
+
+      - name: Workspace Check (all targets)
+        run: >-
+          cargo check --workspace --all-targets
+          --exclude soroban-playground-indexer --exclude soroban-indexer
+          --exclude zk-verifier --exclude testing-framework --exclude property-testing
+          --exclude account-abstraction
+
       - name: Clippy Check
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: >-
+          cargo clippy --workspace --all-targets --all-features
+          --exclude soroban-playground-indexer --exclude soroban-indexer
+          --exclude zk-verifier --exclude testing-framework --exclude property-testing
+          --exclude account-abstraction
+          -- -D warnings
 
       - name: Run Rust Tests
-        run: cargo test --all-targets --all-features
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; m=json.load(sys.stdin); [print(p['name']) for p in m['packages']]")
+          fail=0
+          for pkg in "${packages[@]}"; do
+            case "$pkg" in
+              soroban-playground-indexer|soroban-indexer|zk-verifier|testing-framework|property-testing|account-abstraction)
+                echo "::group::skip $pkg (excluded host/wasm-target-specific crate)"
+                echo "skipped"
+                echo "::endgroup::"
+                continue
+                ;;
+            esac
+            echo "::group::test $pkg"
+            if ! cargo test -p "$pkg" --all-targets --all-features -- --nocapture; then
+              echo "::error title=Rust tests failed::package $pkg failed"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+
+      # Contracts on SDK 20-22 need std and only build for wasm32-unknown-unknown.
+      # account-abstraction uses SDK 26, rejects that target, and builds only for
+      # wasm32v1-none, so the two groups are built separately to avoid cross-SDK
+      # feature unification.
+      - name: Build SDK 20-22 WASM artifacts
+        run: >-
+          cargo build --release --target wasm32-unknown-unknown
+          --workspace
+          --exclude soroban-playground-indexer --exclude soroban-indexer
+          --exclude zk-verifier --exclude testing-framework --exclude property-testing
+          --exclude account-abstraction
+
+      - name: Build SDK 26 WASM artifacts
+        run: >-
+          cargo build --release --target wasm32v1-none
+          -p account-abstraction
+
+      - name: Enforce 64KB WASM size limit
+        run: |
+          set -euo pipefail
+          MAX_BYTES=65536
+          fail=0
+          shopt -s nullglob
+          for wasm in target/wasm32-unknown-unknown/release/*.wasm target/wasm32v1-none/release/*.wasm; do
+            size=$(stat -c%s "$wasm")
+            echo "$wasm: $size bytes"
+            if [ "$size" -gt "$MAX_BYTES" ]; then
+              echo "::error file=$wasm::WASM artifact exceeds 64KB limit ($size bytes)"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Verify release profile settings
+        run: |
+          set -euo pipefail
+          grep -Eq 'opt-level\s*=\s*"z"' Cargo.toml
+          grep -Eq 'codegen-units\s*=\s*1' Cargo.toml
+          grep -Eq 'lto\s*=\s*true' Cargo.toml
+          grep -Eq 'strip\s*=\s*"symbols"' Cargo.toml
+  backend-security-tests:
+    name: Backend Rate Limit & Validation Tests
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Issues #1573 / #1574 and the static compose checks for #1571 / #1572.
+      - name: Run rate limiter, IP spoofing, validation and compose tests
+        working-directory: backend
+        env:
+          RATE_LIMIT_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: >-
+          npx jest
+          tests/rateLimiter.test.js
+          tests/tokenBucket.test.js
+          tests/clientIpSpoofing.test.js
+          tests/ddosMitigation.test.js
+          tests/sorobanSchemas.test.js
+          tests/validationZod.test.js
+          tests/invoke.test.js
+          tests/compile.test.js
+          tests/compileBatch.test.js
+          tests/deployBatch.test.js
+          tests/issues_1024_1029_1027_1026.test.js
+          tests/dockerCompose.test.js
+
+  backup-restore-verification:
+    name: Encrypted Backup Restore Verification
+    if: ${{ github.event_name == 'schedule' && vars.BACKUP_CI_ROLE_ARN != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.BACKUP_CI_ROLE_ARN }}
+          aws-region: ${{ vars.BACKUP_S3_REGION || 'us-east-1' }}
+
+      - name: Restore newest encrypted snapshot and verify SQLite integrity
+        working-directory: backend
+        env:
+          BACKUP_KMS_PROVIDER: aws-kms
+          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+          BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX || 'sqlite-backups/' }}
+          BACKUP_S3_REGION: ${{ vars.BACKUP_S3_REGION || 'us-east-1' }}
+          AWS_KMS_KEY_ID: ${{ vars.BACKUP_AWS_KMS_KEY_ID }}
+        run: bash scripts/backup/verifyRestoreInCi.sh
+
+  compose-stack:
+    name: Docker Compose Data Stack & Local RPC
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Seed local secrets for testing
+        run: |
+          cp secrets/postgres_password.example secrets/postgres_password.txt
+          cp secrets/redis_password.example secrets/redis_password.txt
+          cp secrets/postgres_url.example secrets/postgres_url.txt
+
+      - name: Validate compose files
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.local-rpc.yml \
+            --profile local-rpc config -q
+
+      # #1571: data stores must come up healthy on their own.
+      - name: Boot redis and postgres
+        run: docker compose up -d --wait --wait-timeout 120 redis postgres
+
+      # #1572: offline Stellar network for integration tests.
+      - name: Boot Stellar Quickstart local RPC
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local-rpc.yml \
+            --profile local-rpc up -d --wait --wait-timeout 600 stellar-rpc
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run local RPC integration tests
+        working-directory: backend
+        env:
+          STELLAR_LOCAL_RPC_URL: http://127.0.0.1:8000/rpc
+        run: npx jest tests/localRpc.integration.test.js
+
+      - name: Dump service logs on failure
+        if: failure()
+        run: docker compose --profile local-rpc logs --no-color --tail 200
+
+      - name: Tear down
+        if: always()
+        run: docker compose --profile local-rpc down -v

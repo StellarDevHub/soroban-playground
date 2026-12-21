@@ -6,9 +6,10 @@ import DatabaseService from './databaseService.js';
 import { getDatabase, saveDatabase } from './dbService.js';
 
 class MigrationService {
-  constructor(dbPath = null) {
+  constructor(dbPath = null, migrationsPath = null) {
     this.dbService = new DatabaseService(dbPath);
-    this.migrationsPath = path.join(process.cwd(), 'migrations');
+    this.migrationsPath =
+      migrationsPath || path.join(process.cwd(), 'migrations');
     this.migrationTable = '_schema_migrations';
   }
 
@@ -271,14 +272,21 @@ class MigrationService {
     }
   }
 
-  async migrateUp(dryRun = false) {
+  async migrateUp(dryRun = false, limit = null) {
     const pendingMigrations = await this.getPendingMigrations();
     const results = [];
+    let count = 0;
 
     for (const migration of pendingMigrations) {
+      if (limit !== null && count >= limit) {
+        break;
+      }
       try {
         const result = await this.executeMigration(migration, dryRun);
         results.push(result);
+        if (result.success) {
+          count++;
+        }
 
         if (!dryRun && !result.success) {
           // Attempt rollback on failure
@@ -571,7 +579,9 @@ export function detectPhase(sqlContent) {
  */
 export function detectLockingSQL(sql) {
   const warnings = [];
-  if (/ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\s+.+NOT\s+NULL(?!\s+DEFAULT)/i.test(sql)) {
+  if (
+    /ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\s+.+NOT\s+NULL(?!\s+DEFAULT)/i.test(sql)
+  ) {
     warnings.push(
       'ADD COLUMN NOT NULL without DEFAULT requires a full table rewrite in SQLite'
     );
@@ -585,7 +595,10 @@ export function detectLockingSQL(sql) {
  *   phase='contract' → only migrations tagged `-- @phase: contract`
  *   phase=null       → all pending (same as applyPendingMigrations, backward compat)
  */
-export async function applyPendingMigrationsPhased(phase = null, { dryRun = false } = {}) {
+export async function applyPendingMigrationsPhased(
+  phase = null,
+  { dryRun = false } = {}
+) {
   const files = await readMigrationFiles();
   const ups = files
     .filter((f) => f.direction === 'up')
@@ -601,7 +614,12 @@ export async function applyPendingMigrationsPhased(phase = null, { dryRun = fals
     try {
       sql = await fsp.readFile(f.fullPath, 'utf8');
     } catch (err) {
-      results.push({ status: 'failed', version: f.version, error: err.message, phase: null });
+      results.push({
+        status: 'failed',
+        version: f.version,
+        error: err.message,
+        phase: null,
+      });
       break;
     }
 
@@ -631,10 +649,94 @@ export async function applyPendingMigrationsPhased(phase = null, { dryRun = fals
 }
 
 /**
+ * Verifies that all required tables exist in the database schema.
+ */
+export async function verifyKnexSchemaIntegrity(knex) {
+  const expectedTables = [
+    'users',
+    'organizations',
+    'api_keys',
+    'rate_limit_usage',
+    'tier_limits',
+    'audit_log',
+    'synthetic_assets',
+    'positions',
+    'cors_whitelist',
+    'webhook_subscriptions',
+    'webhook_deliveries',
+    'contract_events',
+    'contract_event_cursor',
+    'contract_verification',
+  ];
+
+  const missingTables = [];
+  for (const table of expectedTables) {
+    const exists = await knex.schema.hasTable(table);
+    if (!exists) missingTables.push(table);
+  }
+
+  if (missingTables.length > 0) {
+    throw new Error(
+      `Schema integrity check failed. Missing expected tables: ${missingTables.join(', ')}`
+    );
+  }
+
+  return { valid: true, tablesChecked: expectedTables.length };
+}
+
+/**
+ * Executes automated Knex migrations on startup with distributed migration locking
+ * and schema integrity verification.
+ */
+export async function runKnexStartupMigrations(customKnex = null) {
+  const env = process.env.NODE_ENV || 'development';
+  const { default: knexConfig } = await import('../../knexfile.js');
+  const { default: knexLib } = await import('knex');
+  const config = knexConfig[env] || knexConfig.development;
+  const knex = customKnex || knexLib(config);
+  const createdInstance = !customKnex;
+
+  try {
+    console.log(
+      '[Migrations] Running Knex startup migrations with distributed locking...'
+    );
+    const [batchNo, log] = await knex.migrate.latest();
+    console.log(
+      `[Migrations] Startup migrations complete. Batch ${batchNo}: ${log.length} migration(s) applied.`
+    );
+
+    const integrity = await verifyKnexSchemaIntegrity(knex);
+    console.log('[Migrations] Schema integrity verified successfully.');
+
+    return {
+      success: true,
+      batchNo,
+      appliedMigrations: log,
+      integrity,
+    };
+  } catch (err) {
+    console.error('[Migrations] Startup migration failed:', err.message);
+    throw err;
+  } finally {
+    if (createdInstance) {
+      await knex.destroy().catch(() => {});
+    }
+  }
+}
+
+/**
  * Initialises the migration tracking table and applies all pending migrations.
  * Intended to be called at server startup before the HTTP server begins listening.
  */
-export async function runStartupMigrations() {
-  await initializeMigrationService();
-  return applyPendingMigrations({ dryRun: false });
+export async function runStartupMigrations(customKnex = null) {
+  try {
+    return await runKnexStartupMigrations(customKnex);
+  } catch (err) {
+    console.warn(
+      '[Migrations] Knex startup migration fallback to legacy runner:',
+      err.message
+    );
+    await initializeMigrationService().catch(() => {});
+    return applyPendingMigrations({ dryRun: false });
+  }
 }

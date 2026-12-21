@@ -3,52 +3,22 @@ import {
   asyncHandler,
   createHttpError,
 } from '../../middleware/errorHandler.js';
-import { invokeSorobanContract } from '../../services/invokeService.js';
+import {
+  invokeSorobanContract,
+  buildCallGraph,
+} from '../../services/invokeService.js';
+
+import { rateLimitMiddleware } from '../../middleware/rateLimiter.js';
+import { validateRequest } from '../../middleware/validation.js';
+import { invokeBodyV2 } from '../../schemas/sorobanSchemas.js';
 
 const router = express.Router();
 
-function validateInvokeRequest(body) {
-  const { contract_id, function_name, args, network, source_account } =
-    body || {};
-  const errors = [];
-
-  if (!contract_id) {
-    errors.push('contract_id is required');
-  } else if (
-    typeof contract_id !== 'string' ||
-    !/^C[A-Z0-9]{55}$/.test(contract_id)
-  ) {
-    errors.push('contract_id must be a valid Stellar contract ID');
-  }
-
-  if (!function_name) {
-    errors.push('function_name is required');
-  } else if (
-    typeof function_name !== 'string' ||
-    !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(function_name)
-  ) {
-    errors.push('function_name must be a valid identifier');
-  }
-
-  if (
-    args !== undefined &&
-    args !== null &&
-    (typeof args !== 'object' || Array.isArray(args))
-  ) {
-    errors.push('args must be an object');
-  }
-
-  return errors.length > 0 ? errors : null;
-}
-
 router.post(
   '/',
+  rateLimitMiddleware('invoke'),
+  validateRequest({ body: invokeBodyV2 }, { format: 'httpError' }),
   asyncHandler(async (req, res, next) => {
-    const errors = validateInvokeRequest(req.body);
-    if (errors) {
-      return next(createHttpError(400, 'Validation failed', errors));
-    }
-
     const { contract_id, function_name, args, network, source_account } =
       req.body;
 
@@ -78,6 +48,7 @@ router.post(
         output: result.parsed,
         stdout: result.stdout,
         stderr: result.stderr,
+        graph: result.graph,
         message: `Function "${result.functionName}" invoked successfully`,
         invoked_at: result.endedAt,
       });
@@ -86,7 +57,13 @@ router.post(
         error?.message || 'Soroban invocation failed',
         error?.stderr ? `stderr: ${error.stderr}` : null,
       ].filter(Boolean);
-      return next(createHttpError(502, 'Invocation failed', details));
+      const httpError = createHttpError(502, 'Invocation failed', details);
+      if (error?.graph) {
+        httpError.graph = error.graph;
+      } else if (error?.stdout) {
+        httpError.graph = buildCallGraph({});
+      }
+      return next(httpError);
     }
   })
 );

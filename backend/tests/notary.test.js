@@ -1,19 +1,23 @@
 import { jest } from '@jest/globals';
 
-jest.unstable_mockModule('../src/services/notaryService.js', () => ({
+jest.mock('../src/services/notaryService.js', () => ({
   notarizeFile: jest.fn(),
   verifyFile: jest.fn(),
   revokeNotarization: jest.fn(),
   listNotarizations: jest.fn(),
 }));
 
-const { notarizeFile, verifyFile, revokeNotarization, listNotarizations } =
-  await import('../src/services/notaryService.js');
+const {
+  notarizeFile,
+  verifyFile,
+  revokeNotarization,
+  listNotarizations,
+} = require('../src/services/notaryService.js');
 
 import express from 'express';
 import request from 'supertest';
-const { default: notaryRoute } = await import('../src/routes/notary.js');
-const { errorHandler } = await import('../src/middleware/errorHandler.js');
+const { default: notaryRoute } = require('../src/routes/notary.js');
+const { errorHandler } = require('../src/middleware/errorHandler.js');
 
 const app = express();
 app.use(express.json());
@@ -85,6 +89,19 @@ describe('POST /api/notary/notarize', () => {
     expect(res.body.details).toContain(
       'metadata must not exceed 500 characters'
     );
+  });
+
+  it('returns 400 when unexpected object keys are provided (strict mode)', async () => {
+    const res = await request(app).post('/api/notary/notarize').send({
+      fileHash: VALID_HASH,
+      metadata: 'my document',
+      unexpectedKey: 'smuggled',
+    });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('Validation failed');
+    expect(Array.isArray(res.body.errors)).toBe(true);
+    expect(res.body.errors[0].code).toBe('unrecognized_keys');
   });
 
   it('propagates service errors', async () => {

@@ -3,7 +3,7 @@ import { jest } from '@jest/globals';
 
 let deploymentState = { activeDeployments: [], history: [] };
 
-const fsMock = {
+const mockFs = {
   mkdirSync: jest.fn(),
   existsSync: jest.fn(() => true),
   readFileSync: jest.fn(() => `${JSON.stringify(deploymentState)}\n`),
@@ -13,35 +13,35 @@ const fsMock = {
   appendFileSync: jest.fn(),
 };
 
-const spawnMock = jest.fn();
+const mockSpawn = jest.fn();
 
-const span = {
+const mockSpan = {
   end: jest.fn(),
   setStatus: jest.fn(),
 };
 
-const alertManager = {
+const mockAlertManager = {
   checkDeploymentFailure: jest.fn(),
 };
 
-jest.unstable_mockModule('fs', () => ({
-  default: fsMock,
-  ...fsMock,
+jest.mock('fs', () => ({
+  default: mockFs,
+  ...mockFs,
 }));
 
-jest.unstable_mockModule('child_process', () => ({
-  spawn: spawnMock,
+jest.mock('child_process', () => ({
+  spawn: mockSpawn,
 }));
 
-jest.unstable_mockModule('../src/utils/tracing.js', () => ({
-  createSpan: jest.fn(() => span),
+jest.mock('../src/utils/tracing.js', () => ({
+  createSpan: jest.fn(() => mockSpan),
   setSpanAttributes: jest.fn(),
   addSpanEvent: jest.fn(),
   injectTraceContext: jest.fn((env) => env),
 }));
 
-jest.unstable_mockModule('../src/utils/alerting.js', () => ({
-  alertManager,
+jest.mock('../src/utils/alerting.js', () => ({
+  alertManager: mockAlertManager,
 }));
 
 const {
@@ -49,7 +49,7 @@ const {
   deployContract,
   getDeploymentState,
   validateDeployContract,
-} = await import('../src/services/deployService.js');
+} = require('../src/services/deployService.js');
 
 function createChildProcess() {
   const child = new EventEmitter();
@@ -70,7 +70,7 @@ describe('deployService', () => {
   beforeEach(() => {
     deploymentState = { activeDeployments: [], history: [] };
     jest.clearAllMocks();
-    fsMock.existsSync.mockReturnValue(true);
+    mockFs.existsSync.mockReturnValue(true);
   });
 
   it('validates deploy contracts before spawning the CLI', () => {
@@ -82,7 +82,7 @@ describe('deployService', () => {
       })
     ).not.toThrow();
 
-    fsMock.existsSync.mockReturnValue(false);
+    mockFs.existsSync.mockReturnValue(false);
     expect(() =>
       validateDeployContract({
         contractName: 'demo',
@@ -94,7 +94,7 @@ describe('deployService', () => {
 
   it('captures stdout and emits progress during a successful deploy', async () => {
     const child = createChildProcess();
-    spawnMock.mockReturnValue(child);
+    mockSpawn.mockReturnValue(child);
 
     const onProgress = jest.fn();
     const promise = deployContract(
@@ -123,7 +123,7 @@ describe('deployService', () => {
 
   it('surfaces CLI failures with captured output', async () => {
     const child = createChildProcess();
-    spawnMock.mockReturnValue(child);
+    mockSpawn.mockReturnValue(child);
 
     const promise = deployContract({
       contractName: 'demo',
@@ -143,7 +143,7 @@ describe('deployService', () => {
   });
 
   it('deploys a batch in dependency order and persists success state', async () => {
-    spawnMock
+    mockSpawn
       .mockImplementationOnce(() => {
         const child = createChildProcess();
         queueSuccessfulClose(child, 'C'.repeat(56));
@@ -179,7 +179,7 @@ describe('deployService', () => {
       'base',
       'derived',
     ]);
-    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(mockSpawn).toHaveBeenCalledTimes(2);
     expect(getDeploymentState().history).toHaveLength(1);
     expect(getDeploymentState().history[0]).toMatchObject({
       deploymentId: 'batch-1',
@@ -188,8 +188,14 @@ describe('deployService', () => {
   });
 
   it('records failed batch deployments and notifies alerting', async () => {
-    const child = createChildProcess();
-    spawnMock.mockReturnValue(child);
+    mockSpawn.mockImplementation(() => {
+      const child = createChildProcess();
+      setImmediate(() => {
+        child.stderr.emit('data', Buffer.from('bad deploy'));
+        child.emit('close', 1);
+      });
+      return child;
+    });
 
     const promise = deployBatchContracts({
       requestId: 'request-2',
@@ -204,11 +210,8 @@ describe('deployService', () => {
       ],
     });
 
-    child.stderr.emit('data', Buffer.from('bad deploy'));
-    child.emit('close', 1);
-
     await expect(promise).rejects.toThrow(/bad deploy/);
-    expect(alertManager.checkDeploymentFailure).toHaveBeenCalledWith(
+    expect(mockAlertManager.checkDeploymentFailure).toHaveBeenCalledWith(
       'batch-2',
       expect.objectContaining({ message: 'bad deploy' })
     );
@@ -217,5 +220,63 @@ describe('deployService', () => {
       status: 'failed',
       error: 'bad deploy',
     });
+  });
+
+  it('automatically fee-bumps and resubmits a stalled CLI deployment', async () => {
+    const firstChild = createChildProcess();
+    const secondChild = createChildProcess();
+
+    mockSpawn.mockReturnValueOnce(firstChild).mockImplementationOnce(() => {
+      queueSuccessfulClose(secondChild, 'E'.repeat(56));
+      return secondChild;
+    });
+
+    let feeCalls = 0;
+    const mockFetch = jest.fn().mockImplementation(async () => {
+      feeCalls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          last_ledger_base_fee: '100',
+          fee_charged: { p90: feeCalls === 1 ? '200' : '500' },
+          max_fee: { p90: feeCalls === 1 ? '250' : '600' },
+        }),
+      };
+    });
+
+    const onProgress = jest.fn();
+    const onFeeBump = jest.fn();
+
+    const result = await deployContract(
+      {
+        contractName: 'stalled-demo',
+        id: 'stalled-demo',
+        wasmPath: '/tmp/stalled.wasm',
+        sourceAccount: 'GABC123',
+        network: 'testnet',
+        feeBump: {
+          stallTimeoutMs: 25,
+          maxBumps: 2,
+          fetchImpl: mockFetch,
+          onFeeBump,
+        },
+      },
+      { onProgress }
+    );
+
+    expect(result).toMatchObject({
+      contractId: 'E'.repeat(56),
+      fee: 600,
+      feeBumps: 1,
+    });
+    expect(mockSpawn).toHaveBeenCalledTimes(2);
+    expect(mockSpawn.mock.calls[0][1]).toContain('--fee');
+    expect(mockSpawn.mock.calls[0][1]).toContain('250');
+    expect(mockSpawn.mock.calls[1][1]).toContain('600');
+    expect(onFeeBump).toHaveBeenCalledTimes(1);
+    expect(onProgress).toHaveBeenCalledWith(
+      'fee-bumping',
+      expect.stringContaining('250 to 600')
+    );
   });
 });

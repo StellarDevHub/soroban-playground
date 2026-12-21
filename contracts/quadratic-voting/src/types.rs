@@ -25,6 +25,8 @@ pub struct Proposal {
     pub votes_for: i128,
     /// Quadratic-weighted votes against
     pub votes_against: i128,
+    /// Snapshot of total supply at proposal creation (for quorum calc)
+    pub total_supply_snapshot: i128,
     pub vote_start: u64,
     pub vote_end: u64,
 }
@@ -35,18 +37,25 @@ pub enum InstanceKey {
     ProposalCount,
     Paused,
     VotingPeriod,
-    MaxCreditsPerUser,
+    /// Total governance token supply
+    TotalSupply,
+    /// Quorum in basis points (default 400 = 4%)
+    QuorumBps,
+    /// Address of the DID registry contract used for proof-of-unique-human
+    DidRegistry,
 }
 
 #[contracttype]
 pub enum DataKey {
     Proposal(u32),
-    /// Credits allocated to (voter, proposal_id)
-    UserCredits(Address, u32),
+    /// Governance token balance for an address
+    Balance(Address),
     /// Whether address is whitelisted
     Whitelisted(Address),
     /// Voted: (proposal_id, voter)
     Voted(u32, Address),
+    /// Locked token balance for an address until the given ledger timestamp
+    Locked(Address),
 }
 
 #[contracterror]
@@ -61,9 +70,17 @@ pub enum Error {
     AlreadyVoted = 6,
     NotWhitelisted = 7,
     ProposalNotActive = 8,
-    InvalidCredits = 9,
-    ExceedsMaxCredits = 10,
-    ContractPaused = 11,
-    EmptyTitle = 12,
-    VotingStillActive = 13,
+    ContractPaused = 9,
+    EmptyTitle = 10,
+    VotingStillActive = 11,
+    InsufficientVotingPower = 12,
+    QuorumNotReached = 13,
+    /// Arithmetic overflow in quadratic cost computation
+    Overflow = 14,
+    /// Voter has no verified unique-human identity in the DID registry
+    IdentityNotVerified = 15,
+    /// DID registry contract not configured
+    DidRegistryNotSet = 16,
+    /// Voter tokens are locked for an active election
+    TokensLocked = 17,
 }

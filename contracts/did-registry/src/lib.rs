@@ -155,10 +155,12 @@ impl DidRegistry {
     // ── Queries ───────────────────────────────────────────────────────────────
 
     pub fn get_identity(env: Env, owner: Address) -> Result<Identity, Error> {
+        ensure_initialized(&env)?;
         load_identity(&env, &owner)
     }
 
     pub fn get_credential(env: Env, credential_id: u32) -> Result<Credential, Error> {
+        ensure_initialized(&env)?;
         load_credential(&env, credential_id)
     }
 
@@ -191,14 +193,46 @@ impl DidRegistry {
         let is_valid = is_credential_valid(&cred, now);
 
         // Mark as expired if applicable
-        if !is_valid && cred.status == CredentialStatus::Active && cred.expires_at > 0 && cred.expires_at <= now {
+        if !is_valid
+            && cred.status == CredentialStatus::Active
+            && cred.expires_at > 0
+            && cred.expires_at <= now
+        {
             let mut updated = cred;
             updated.status = CredentialStatus::Expired;
             save_credential(&env, &updated);
         }
 
-        env.events().publish((symbol_short!("verify"),), (credential_id, is_valid));
+        env.events()
+            .publish((symbol_short!("verify"),), (credential_id, is_valid));
         Ok(is_valid)
+    }
+
+    /// Verify that a credential's schema_hash matches the expected value.
+    ///
+    /// This guards against credential re-use across schema versions: issuers
+    /// must commit to a schema hash at issuance, and consumers can confirm the
+    /// credential conforms to the schema they expect.
+    ///
+    /// # Errors
+    /// - [`Error::CredentialNotFound`] if the credential does not exist.
+    /// - [`Error::InvalidCredential`]  if the schema hash does not match.
+    pub fn verify_credential_schema(
+        env: Env,
+        credential_id: u32,
+        expected_schema_hash: u64,
+    ) -> Result<bool, Error> {
+        ensure_initialized(&env)?;
+        if expected_schema_hash == 0 {
+            return Err(Error::InvalidCredential);
+        }
+        let cred = load_credential(&env, credential_id)?;
+        let matches = cred.schema_hash == expected_schema_hash;
+        env.events().publish(
+            (symbol_short!("sch_ver"),),
+            (credential_id, expected_schema_hash, matches),
+        );
+        Ok(matches)
     }
 
     // ── Reputation System ──────────────────────────────────────────────────
@@ -218,7 +252,8 @@ impl DidRegistry {
             return Err(Error::InvalidReputation);
         }
         let score = apply_reputation_delta(&env, &subject, amount)?;
-        env.events().publish((symbol_short!("boost"),), (&subject, amount));
+        env.events()
+            .publish((symbol_short!("boost"),), (&subject, amount));
         Ok(score)
     }
 
@@ -230,7 +265,8 @@ impl DidRegistry {
             return Err(Error::InvalidReputation);
         }
         let score = apply_reputation_delta(&env, &subject, -amount)?;
-        env.events().publish((symbol_short!("penalize"),), (&subject, amount));
+        env.events()
+            .publish((symbol_short!("penalize"),), (&subject, amount));
         Ok(score)
     }
 

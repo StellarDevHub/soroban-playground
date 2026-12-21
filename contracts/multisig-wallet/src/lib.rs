@@ -30,14 +30,17 @@ mod storage;
 mod test;
 mod types;
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, String, Vec};
 
 use crate::storage::{
-    get_max_delay, get_min_delay, get_threshold, get_tx, get_tx_count, has_owner, is_confirmed,
-    is_initialized, record_confirmation, remove_confirmation, set_initialized, set_max_delay,
-    set_min_delay, set_threshold, set_tx, set_tx_count,
+    get_max_delay, get_min_delay, get_owner_at, get_owner_count, get_owner_nonce, get_owner_pubkey,
+    get_owner_weight, get_threshold, get_tx, get_tx_count, has_owner, is_confirmed, is_initialized,
+    record_confirmation, remove_confirmation, remove_is_owner, remove_owner_at, remove_owner_nonce,
+    remove_owner_pubkey, remove_owner_weight, set_initialized, set_is_owner, set_max_delay,
+    set_min_delay, set_owner_at, set_owner_count, set_owner_nonce, set_owner_pubkey,
+    set_owner_weight, set_threshold, set_tx, set_tx_count,
 };
-use crate::types::{DataKey, Error, InstanceKey, Transaction, TxStatus};
+use crate::types::{Error, Transaction, TxStatus};
 
 // ── Contract entry point ──────────────────────────────────────────────────────
 
@@ -83,16 +86,10 @@ impl MultisigWallet {
         }
 
         // Persist owners.
-        env.storage()
-            .instance()
-            .set(&InstanceKey::OwnerCount, &seen.len());
+        set_owner_count(&env, seen.len());
         for (i, owner) in seen.iter().enumerate() {
-            env.storage()
-                .persistent()
-                .set(&DataKey::OwnerAt(i as u32), &owner);
-            env.storage()
-                .persistent()
-                .set(&DataKey::IsOwner(owner.clone()), &true);
+            set_owner_at(&env, i as u32, &owner);
+            set_is_owner(&env, &owner);
         }
 
         set_threshold(&env, threshold);
@@ -101,10 +98,8 @@ impl MultisigWallet {
         set_tx_count(&env, 0);
         set_initialized(&env);
 
-        env.events().publish(
-            (symbol_short!("Init"),),
-            (threshold, min_delay, max_delay),
-        );
+        env.events()
+            .publish((symbol_short!("Init"),), (threshold, min_delay, max_delay));
         Ok(())
     }
 
@@ -120,20 +115,10 @@ impl MultisigWallet {
             return Err(Error::OwnerExists);
         }
 
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&InstanceKey::OwnerCount)
-            .unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&DataKey::OwnerAt(count), &new_owner);
-        env.storage()
-            .persistent()
-            .set(&DataKey::IsOwner(new_owner.clone()), &true);
-        env.storage()
-            .instance()
-            .set(&InstanceKey::OwnerCount, &(count + 1));
+        let count = get_owner_count(&env);
+        set_owner_at(&env, count, &new_owner);
+        set_is_owner(&env, &new_owner);
+        set_owner_count(&env, count + 1);
 
         env.events()
             .publish((symbol_short!("OwnerAdd"),), (caller, new_owner));
@@ -154,11 +139,7 @@ impl MultisigWallet {
             return Err(Error::SelfRemoval);
         }
 
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&InstanceKey::OwnerCount)
-            .unwrap_or(0);
+        let count = get_owner_count(&env);
         if count - 1 < get_threshold(&env) {
             return Err(Error::InvalidThreshold);
         }
@@ -166,36 +147,27 @@ impl MultisigWallet {
         // Find owner's index and swap with last.
         let mut idx: Option<u32> = None;
         for i in 0..count {
-            let cur: Address = env
-                .storage()
-                .persistent()
-                .get(&DataKey::OwnerAt(i))
-                .unwrap();
-            if cur == owner {
-                idx = Some(i);
-                break;
+            if let Some(cur) = get_owner_at(&env, i) {
+                if cur == owner {
+                    idx = Some(i);
+                    break;
+                }
             }
         }
         if let Some(i) = idx {
             let last_idx = count - 1;
             if i != last_idx {
-                let last: Address = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::OwnerAt(last_idx))
-                    .unwrap();
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::OwnerAt(i), &last);
+                if let Some(last) = get_owner_at(&env, last_idx) {
+                    set_owner_at(&env, i, &last);
+                }
             }
-            env.storage().persistent().remove(&DataKey::OwnerAt(last_idx));
+            remove_owner_at(&env, last_idx);
         }
-        env.storage()
-            .persistent()
-            .remove(&DataKey::IsOwner(owner.clone()));
-        env.storage()
-            .instance()
-            .set(&InstanceKey::OwnerCount, &(count - 1));
+        remove_is_owner(&env, &owner);
+        remove_owner_weight(&env, &owner);
+        remove_owner_pubkey(&env, &owner);
+        remove_owner_nonce(&env, &owner);
+        set_owner_count(&env, count - 1);
 
         env.events()
             .publish((symbol_short!("OwnerRem"),), (caller, owner));
@@ -211,11 +183,7 @@ impl MultisigWallet {
         if new_threshold == 0 {
             return Err(Error::InvalidThreshold);
         }
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&InstanceKey::OwnerCount)
-            .unwrap_or(0);
+        let count = get_owner_count(&env);
         if new_threshold > count {
             return Err(Error::InvalidThreshold);
         }
@@ -243,6 +211,57 @@ impl MultisigWallet {
         set_max_delay(&env, max_delay);
         env.events()
             .publish((symbol_short!("DelayChg"),), (caller, min_delay, max_delay));
+        Ok(())
+    }
+
+    // ── Weight-based signers ─────────────────────────────────────────────────
+
+    /// Set an owner's voting weight. Only callable by an existing owner.
+    /// Weights default to 1, so wallets configured before weights existed
+    /// behave exactly as before. Weight must be at least 1.
+    pub fn set_owner_weight(
+        env: Env,
+        caller: Address,
+        owner: Address,
+        weight: u32,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        caller.require_auth();
+        require_owner(&env, &caller)?;
+        require_owner(&env, &owner)?;
+
+        if weight == 0 {
+            return Err(Error::InvalidWeight);
+        }
+        set_owner_weight(&env, &owner, weight);
+        env.events()
+            .publish((symbol_short!("WeightChg"),), (caller, owner, weight));
+        Ok(())
+    }
+
+    /// Voting weight of an owner (1 when never set).
+    pub fn get_owner_weight(env: Env, owner: Address) -> Result<u32, Error> {
+        ensure_initialized(&env)?;
+        require_owner(&env, &owner)?;
+        Ok(get_owner_weight(&env, &owner))
+    }
+
+    /// Register an owner's ed25519 public key for off-chain signature
+    /// confirmations. Only callable by an existing owner.
+    pub fn set_owner_pubkey(
+        env: Env,
+        caller: Address,
+        owner: Address,
+        pubkey: BytesN<32>,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        caller.require_auth();
+        require_owner(&env, &caller)?;
+        require_owner(&env, &owner)?;
+
+        set_owner_pubkey(&env, &owner, &pubkey);
+        env.events()
+            .publish((symbol_short!("PubkeyReg"),), (caller, owner));
         Ok(())
     }
 
@@ -287,6 +306,7 @@ impl MultisigWallet {
             data: data.clone(),
             status: TxStatus::Pending,
             confirmations: 0,
+            confirmation_weight: 0,
             created_at: now,
             delay,
             execute_after: 0,
@@ -300,9 +320,10 @@ impl MultisigWallet {
     }
 
     /// Confirm a pending transaction. The caller must be an owner and must
-    /// not have already confirmed the transaction. When the threshold is
-    /// reached the transaction becomes `Ready` and its `execute_after` is
-    /// set to `now + delay`.
+    /// not have already confirmed the transaction. The owner's weight is
+    /// added to the confirmation weight; when it reaches the threshold the
+    /// transaction becomes `Ready` and its `execute_after` is set to
+    /// `now + delay`.
     pub fn confirm_transaction(env: Env, owner: Address, tx_id: u32) -> Result<(), Error> {
         ensure_initialized(&env)?;
         owner.require_auth();
@@ -318,8 +339,9 @@ impl MultisigWallet {
 
         record_confirmation(&env, tx_id, &owner);
         tx.confirmations += 1;
+        tx.confirmation_weight += get_owner_weight(&env, &owner) as u64;
 
-        if tx.confirmations >= get_threshold(&env) {
+        if tx.confirmation_weight >= get_threshold(&env) as u64 {
             tx.status = TxStatus::Ready;
             tx.execute_after = env.ledger().timestamp() + tx.delay;
         }
@@ -349,8 +371,13 @@ impl MultisigWallet {
 
         remove_confirmation(&env, tx_id, &owner);
         tx.confirmations -= 1;
+        // Saturating: the owner's weight may have been lowered after they
+        // confirmed, and revocation must never trap on underflow.
+        tx.confirmation_weight = tx
+            .confirmation_weight
+            .saturating_sub(get_owner_weight(&env, &owner) as u64);
 
-        if tx.status == TxStatus::Ready && tx.confirmations < get_threshold(&env) {
+        if tx.status == TxStatus::Ready && tx.confirmation_weight < get_threshold(&env) as u64 {
             tx.status = TxStatus::Pending;
             tx.execute_after = 0;
         }
@@ -409,34 +436,121 @@ impl MultisigWallet {
         Ok(())
     }
 
+    // ── Off-chain signature confirmations ────────────────────────────────────
+
+    /// Confirm a pending transaction with an off-chain ed25519 signature
+    /// instead of an on-chain authorization.
+    ///
+    /// The owner signs `b"MSIG1" || pubkey || tx_id_be || nonce_be` with the
+    /// key registered via [`Self::set_owner_pubkey`]. Anyone (typically an
+    /// aggregator) can submit collected signatures; each consumes the
+    /// owner's current nonce, so a captured signature can never be replayed.
+    /// Weight accounting matches [`Self::confirm_transaction`].
+    ///
+    /// Like `require_auth`, an invalid signature traps rather than returning
+    /// an error.
+    pub fn confirm_with_signature(
+        env: Env,
+        owner: Address,
+        tx_id: u32,
+        nonce: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        require_owner(&env, &owner)?;
+
+        let mut tx = get_tx(&env, tx_id)?;
+        if tx.status != TxStatus::Pending {
+            return Err(Error::WrongStatus);
+        }
+        if is_confirmed(&env, tx_id, &owner) {
+            return Err(Error::AlreadyConfirmed);
+        }
+        if nonce != get_owner_nonce(&env, &owner) {
+            return Err(Error::InvalidNonce);
+        }
+        let pubkey = get_owner_pubkey(&env, &owner).ok_or(Error::MissingPubkey)?;
+
+        let mut payload = Bytes::from_slice(&env, b"MSIG1");
+        payload.append(&Bytes::from_array(&env, &pubkey.to_array()));
+        payload.append(&Bytes::from_array(&env, &tx_id.to_be_bytes()));
+        payload.append(&Bytes::from_array(&env, &nonce.to_be_bytes()));
+        env.crypto().ed25519_verify(&pubkey, &payload, &signature);
+
+        set_owner_nonce(&env, &owner, nonce + 1);
+        record_confirmation(&env, tx_id, &owner);
+        tx.confirmations += 1;
+        tx.confirmation_weight += get_owner_weight(&env, &owner) as u64;
+
+        if tx.confirmation_weight >= get_threshold(&env) as u64 {
+            tx.status = TxStatus::Ready;
+            tx.execute_after = env.ledger().timestamp() + tx.delay;
+        }
+        set_tx(&env, &tx);
+
+        env.events()
+            .publish((symbol_short!("SigConf"),), (tx_id, owner));
+        Ok(())
+    }
+
+    /// Current off-chain signature nonce of an owner.
+    pub fn get_owner_nonce(env: Env, owner: Address) -> Result<u64, Error> {
+        ensure_initialized(&env)?;
+        require_owner(&env, &owner)?;
+        Ok(get_owner_nonce(&env, &owner))
+    }
+
+    // ── Batch execution ──────────────────────────────────────────────────────
+
+    /// Execute several `Ready` transactions whose delays have elapsed.
+    /// All-or-nothing: every id is validated before anything executes, so a
+    /// single unready transaction fails the whole batch without partial
+    /// effects. Returns the executed ids in order.
+    pub fn execute_batch(env: Env, caller: Address, tx_ids: Vec<u32>) -> Result<Vec<u32>, Error> {
+        ensure_initialized(&env)?;
+        caller.require_auth();
+        require_owner(&env, &caller)?;
+
+        let now = env.ledger().timestamp();
+        for tx_id in tx_ids.iter() {
+            let tx = get_tx(&env, tx_id)?;
+            if tx.status != TxStatus::Ready {
+                return Err(Error::WrongStatus);
+            }
+            if now < tx.execute_after {
+                return Err(Error::DelayNotElapsed);
+            }
+        }
+
+        let mut executed: Vec<u32> = Vec::new(&env);
+        for tx_id in tx_ids.iter() {
+            let mut tx = get_tx(&env, tx_id)?;
+            tx.status = TxStatus::Executed;
+            set_tx(&env, &tx);
+            env.events()
+                .publish((symbol_short!("Execute"),), (tx_id, caller.clone()));
+            executed.push_back(tx_id);
+        }
+        Ok(executed)
+    }
+
     // ── Read-only queries ────────────────────────────────────────────────────
 
     pub fn get_owners(env: Env) -> Result<Vec<Address>, Error> {
         ensure_initialized(&env)?;
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&InstanceKey::OwnerCount)
-            .unwrap_or(0);
+        let count = get_owner_count(&env);
         let mut out: Vec<Address> = Vec::new(&env);
         for i in 0..count {
-            let a: Address = env
-                .storage()
-                .persistent()
-                .get(&DataKey::OwnerAt(i))
-                .unwrap();
-            out.push_back(a);
+            if let Some(a) = get_owner_at(&env, i) {
+                out.push_back(a);
+            }
         }
         Ok(out)
     }
 
     pub fn get_owner_count(env: Env) -> Result<u32, Error> {
         ensure_initialized(&env)?;
-        Ok(env
-            .storage()
-            .instance()
-            .get(&InstanceKey::OwnerCount)
-            .unwrap_or(0))
+        Ok(get_owner_count(&env))
     }
 
     pub fn is_owner(env: Env, addr: Address) -> Result<bool, Error> {
