@@ -6,6 +6,8 @@
 //! conservation across nested tiers, pull-payment isolation from beneficiary
 //! contracts, multi-token withdrawal, and immutable vs updatable terms.
 
+extern crate std;
+
 use crate::{Child, Error, Node, RoyaltySplitter, RoyaltySplitterClient, MAX_AMOUNT};
 use soroban_sdk::{
     contract, contractimpl,
@@ -27,8 +29,10 @@ struct Harness {
 impl Harness {
     /// Deploy with `tree`, mint `funds` to the payer and approve the
     /// splitter to pull them.
-    fn new(updatable: bool, tree: &Node, funds: i128) -> Self {
-        let env = Env::default();
+    fn new(env: &Env, updatable: bool, tree: &Node, funds: i128) -> Self {
+        // The tree's addresses and vectors live in the caller's `env`, so the
+        // contract must be deployed into that same environment.
+        let env = env.clone();
         env.mock_all_auths();
 
         let admin = Address::generate(&env);
@@ -112,24 +116,21 @@ fn band_tree(env: &Env) -> (Node, Vec<Address>, Address) {
 fn nested_split_has_zero_truncation_loss() {
     let env = Env::default();
     let (root, members, producer) = band_tree(&env);
-    let h = Harness::new(true, &root, 2_000_000);
+    let h = Harness::new(&env, true, &root, 2_000_000);
 
-    // 1_000_001 * 40% = 400_000.4 -> band gets 400_001 (remainder +1);
-    // band pays 4 members 100_000.25 each -> first member +1 dust unit.
-    // 1_000_001 * 60% = 600_000.6 -> producer floor 600_000.
+    // 1_000_001 * 40% = 400_000.4 and * 60% = 600_000.6: the single dust
+    // unit goes to the larger fractional part (largest-remainder method), so
+    // the producer gets 600_001 and the band exactly 400_000, which its four
+    // members split evenly with no dust.
     h.distribute(1_000_001);
 
-    assert_eq!(
-        h.client.claimable(&members.get(0).unwrap(), &h.token_id),
-        100_001
-    );
-    for i in 1..4 {
+    for i in 0..4 {
         assert_eq!(
             h.client.claimable(&members.get(i).unwrap(), &h.token_id),
             100_000
         );
     }
-    assert_eq!(h.client.claimable(&producer, &h.token_id), 600_000);
+    assert_eq!(h.client.claimable(&producer, &h.token_id), 600_001);
 
     let distributed_total: i128 = (0..4)
         .map(|i| h.client.claimable(&members.get(i).unwrap(), &h.token_id))
@@ -143,7 +144,7 @@ fn nested_split_has_zero_truncation_loss() {
 fn conserves_value_for_every_remainder_across_three_levels() {
     let env = Env::default();
     let (root, leaves) = three_level_tree(&env);
-    let h = Harness::new(true, &root, 100_000);
+    let h = Harness::new(&env, true, &root, 100_000);
 
     for amount in 1..=60i128 {
         h.distribute(amount);
@@ -164,7 +165,7 @@ fn conserves_value_for_every_remainder_across_three_levels() {
 fn preview_split_matches_actual_distribution() {
     let env = Env::default();
     let (root, members, producer) = band_tree(&env);
-    let h = Harness::new(true, &root, 1_000_000);
+    let h = Harness::new(&env, true, &root, 1_000_000);
 
     let credits = h.client.preview_split(&root, &99_999);
     let preview_total: i128 = credits.iter().map(|(_, amount)| amount).sum();
@@ -182,7 +183,7 @@ fn single_leaf_receives_everything() {
     let env = Env::default();
     let leaf = Address::generate(&env);
     let root = Node::Beneficiary(leaf.clone());
-    let h = Harness::new(true, &root, 1_000);
+    let h = Harness::new(&env, true, &root, 1_000);
 
     h.distribute(777);
     assert_eq!(h.client.claimable(&leaf, &h.token_id), 777);
@@ -192,7 +193,7 @@ fn single_leaf_receives_everything() {
 fn successive_distributions_accumulate() {
     let env = Env::default();
     let (root, members, producer) = band_tree(&env);
-    let h = Harness::new(true, &root, 10_000);
+    let h = Harness::new(&env, true, &root, 10_000);
 
     h.distribute(1_000);
     h.distribute(500);
@@ -273,7 +274,7 @@ fn distribution_never_invokes_beneficiary_contracts() {
         },
     ]);
 
-    let h = Harness::new(true, &root, 1_000_000);
+    let h = Harness::new(&env, true, &root, 1_000_000);
     h.distribute(1_000_000);
 
     // The trapped contract is merely credited, never called.
@@ -284,7 +285,7 @@ fn distribution_never_invokes_beneficiary_contracts() {
 fn claim_pays_out_and_zeroes_balance() {
     let env = Env::default();
     let leaf = Address::generate(&env);
-    let h = Harness::new(true, &Node::Beneficiary(leaf.clone()), 1_000);
+    let h = Harness::new(&env, true, &Node::Beneficiary(leaf.clone()), 1_000);
 
     h.distribute(500);
     assert_eq!(h.client.claim(&leaf, &h.token_id), 500);
@@ -303,7 +304,7 @@ fn claim_pays_out_and_zeroes_balance() {
 fn beneficiaries_withdraw_across_multiple_tokens() {
     let env = Env::default();
     let (root, members, producer) = band_tree(&env);
-    let h = Harness::new(true, &root, 1_000_000);
+    let h = Harness::new(&env, true, &root, 1_000_000);
 
     let usdc_admin = Address::generate(&env);
     let usdc_id = env.register_stellar_asset_contract_v2(usdc_admin).address();
@@ -325,7 +326,8 @@ fn beneficiaries_withdraw_across_multiple_tokens() {
     assert_eq!(h.client.claimable(&member, &usdc_id), 30_000);
 
     assert_eq!(h.client.claim(&member, &usdc_id), 30_000);
-    assert_eq!(h.balance(&member), 40_000);
+    assert_eq!(h.balance(&member), 10_000);
+    assert_eq!(usdc.balance(&member), 30_000);
     let _ = producer;
 }
 
@@ -335,7 +337,7 @@ fn beneficiaries_withdraw_across_multiple_tokens() {
 fn immutable_config_rejects_tree_update() {
     let env = Env::default();
     let (root, ..) = band_tree(&env);
-    let h = Harness::new(false, &root, 1_000);
+    let h = Harness::new(&env, false, &root, 1_000);
     let new_root = Node::Beneficiary(Address::generate(&env));
 
     assert_eq!(
@@ -349,7 +351,7 @@ fn updatable_config_replaces_tree() {
     let env = Env::default();
     let old_leaf = Address::generate(&env);
     let new_leaf = Address::generate(&env);
-    let h = Harness::new(true, &Node::Beneficiary(old_leaf.clone()), 1_000);
+    let h = Harness::new(&env, true, &Node::Beneficiary(old_leaf.clone()), 1_000);
 
     h.client
         .update_tree(&h.admin, &Node::Beneficiary(new_leaf.clone()));
@@ -363,7 +365,7 @@ fn updatable_config_replaces_tree() {
 fn non_admin_cannot_update_tree() {
     let env = Env::default();
     let (root, ..) = band_tree(&env);
-    let h = Harness::new(true, &root, 1_000);
+    let h = Harness::new(&env, true, &root, 1_000);
     let stranger = Address::generate(&env);
     let new_root = Node::Beneficiary(Address::generate(&env));
 
@@ -375,8 +377,8 @@ fn non_admin_cannot_update_tree() {
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
-fn init_error(tree: &Node) -> Error {
-    let env = Env::default();
+fn init_error(env: &Env, tree: &Node) -> Error {
+    let env = env.clone();
     env.mock_all_auths();
     let contract_id = env.register_contract(None, RoyaltySplitter);
     let client = RoyaltySplitterClient::new(&env, &contract_id);
@@ -401,7 +403,7 @@ fn rejects_bps_not_summing_to_10000() {
             node: Node::Beneficiary(Address::generate(&env)),
         },
     ]);
-    assert_eq!(init_error(&tree), Error::InvalidBps);
+    assert_eq!(init_error(&env, &tree), Error::InvalidBps);
 }
 
 #[test]
@@ -418,14 +420,14 @@ fn rejects_zero_bps_child() {
             node: Node::Beneficiary(Address::generate(&env)),
         },
     ]);
-    assert_eq!(init_error(&tree), Error::InvalidBps);
+    assert_eq!(init_error(&env, &tree), Error::InvalidBps);
 }
 
 #[test]
 fn rejects_empty_splitter() {
     let env = Env::default();
     let tree = Node::Splitter(Vec::new(&env));
-    assert_eq!(init_error(&tree), Error::EmptySplitter);
+    assert_eq!(init_error(&env, &tree), Error::EmptySplitter);
 }
 
 #[test]
@@ -442,7 +444,7 @@ fn rejects_tree_deeper_than_max_depth() {
             },
         ]);
     }
-    assert_eq!(init_error(&tree), Error::TooDeep);
+    assert_eq!(init_error(&env, &tree), Error::TooDeep);
 }
 
 #[test]
@@ -460,7 +462,7 @@ fn test_circular_dependency_rejected() {
             node: Node::Beneficiary(shared.clone()),
         },
     ]);
-    assert_eq!(init_error(&tree), Error::CircularDependency);
+    assert_eq!(init_error(&env, &tree), Error::CircularDependency);
 }
 
 #[test]
@@ -477,7 +479,7 @@ fn test_deeply_nested_10_party_split() {
         });
     }
     let tree = Node::Splitter(children);
-    let h = Harness::new(false, &tree, 100_000);
+    let h = Harness::new(&env, false, &tree, 100_000);
     h.distribute(100_000);
     for addr in addrs.iter() {
         assert_eq!(h.claim_if_any(&addr), 10_000);
@@ -488,7 +490,7 @@ fn test_deeply_nested_10_party_split() {
 fn initialize_is_once_only() {
     let env = Env::default();
     let (root, ..) = band_tree(&env);
-    let h = Harness::new(true, &root, 1_000);
+    let h = Harness::new(&env, true, &root, 1_000);
 
     assert_eq!(
         h.client
@@ -501,7 +503,7 @@ fn initialize_is_once_only() {
 fn rejects_zero_negative_and_oversized_amounts() {
     let env = Env::default();
     let (root, ..) = band_tree(&env);
-    let h = Harness::new(true, &root, 1_000);
+    let h = Harness::new(&env, true, &root, 1_000);
 
     assert_eq!(
         h.client.try_distribute(&h.payer, &h.token_id, &0),
@@ -515,5 +517,256 @@ fn rejects_zero_negative_and_oversized_amounts() {
         h.client
             .try_distribute(&h.payer, &h.token_id, &(MAX_AMOUNT + 1)),
         Err(Ok(Error::AmountTooLarge))
+    );
+}
+
+// ── Remainder dust distribution (largest remainder, rotating ties) ─────────
+
+fn flat_tree(env: &Env, bps: &[u32]) -> (Node, Vec<Address>) {
+    let mut children = Vec::new(env);
+    let mut leaves = Vec::new(env);
+    for share in bps {
+        let leaf = Address::generate(env);
+        leaves.push_back(leaf.clone());
+        children.push_back(Child {
+            share_bps: *share,
+            node: Node::Beneficiary(leaf),
+        });
+    }
+    (Node::Splitter(children), leaves)
+}
+
+#[test]
+fn dust_goes_to_the_largest_fractional_remainder() {
+    let env = Env::default();
+    // 7 * [1000, 2000, 7000] bps = [0.7, 1.4, 4.9]: floors 0+1+4 = 5, two
+    // dust units go to the 0.9 and 0.7 parts, never to the 0.4 part.
+    let (root, leaves) = flat_tree(&env, &[1000, 2000, 7000]);
+    let h = Harness::new(&env, true, &root, 1_000);
+    h.distribute(7);
+    let got: std::vec::Vec<i128> = leaves
+        .iter()
+        .map(|leaf| h.client.claimable(&leaf, &h.token_id))
+        .collect();
+    assert_eq!(got, std::vec![1, 1, 5]);
+}
+
+#[test]
+fn equal_remainders_rotate_between_distributions() {
+    let env = Env::default();
+    let (root, leaves) = flat_tree(&env, &[2500, 2500, 2500, 2500]);
+    let h = Harness::new(&env, true, &root, 1_000);
+    // Each distribution of 1 leaves one dust unit among four exact ties; the
+    // rotation hands it to a different payee every time.
+    for round in 0..4u32 {
+        assert_eq!(h.client.rotation(), round);
+        h.distribute(1);
+    }
+    for leaf in leaves.iter() {
+        assert_eq!(
+            h.client.claimable(&leaf, &h.token_id),
+            1,
+            "every tie takes a turn"
+        );
+    }
+}
+
+#[test]
+fn distribution_reports_dust_in_an_event() {
+    use soroban_sdk::{symbol_short, testutils::Events as _, IntoVal};
+    let env = Env::default();
+    let (root, _) = flat_tree(&env, &[3334, 3333, 3333]);
+    let h = Harness::new(&env, true, &root, 1_000);
+    h.distribute(2);
+    let env = &h.client.env;
+    let events = env.events().all();
+    let dust = events.iter().find(|(_, topics, _)| {
+        *topics == (symbol_short!("splitter"), symbol_short!("dust")).into_val(env)
+    });
+    let (_, _, data) = dust.expect("dust event");
+    let (token, units, rotation): (Address, i128, u32) = soroban_sdk::FromVal::from_val(env, &data);
+    assert_eq!((token, units, rotation), (h.token_id.clone(), 2, 0));
+}
+
+/// Deterministic pseudo-random generator so the property test is repeatable
+/// without extra dependencies.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Splits 10,000 bps into `n` random positive weights.
+fn random_bps(rng: &mut Lcg, n: u32) -> std::vec::Vec<u32> {
+    let mut cuts: std::vec::Vec<u32> = (0..n - 1).map(|_| 1 + rng.below(9_999) as u32).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut bps = std::vec::Vec::new();
+    let mut prev = 0u32;
+    for cut in cuts {
+        bps.push(cut - prev);
+        prev = cut;
+    }
+    bps.push(10_000 - prev);
+    bps
+}
+
+#[test]
+fn property_random_splits_conserve_value_and_stay_within_one_unit() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, RoyaltySplitter);
+    let client = RoyaltySplitterClient::new(&env, &contract_id);
+    let mut rng = Lcg(0x5eed);
+
+    for case in 0..200 {
+        // A random two-level tree: a flat root whose children are leaves or
+        // flat sub-splitters.
+        let root_n = 1 + rng.below(8) as u32;
+        let root_bps = random_bps(&mut rng, root_n);
+        let mut children = Vec::new(&env);
+        // (leaf, effective weight as a fraction numerator over 10^8)
+        let mut expected: std::vec::Vec<(Address, i128)> = std::vec::Vec::new();
+        for share in &root_bps {
+            if rng.below(2) == 0 {
+                let leaf = Address::generate(&env);
+                expected.push((leaf.clone(), *share as i128 * 10_000));
+                children.push_back(Child {
+                    share_bps: *share,
+                    node: Node::Beneficiary(leaf),
+                });
+            } else {
+                let sub_n = 1 + rng.below(6) as u32;
+                let sub_bps = random_bps(&mut rng, sub_n);
+                let mut sub = Vec::new(&env);
+                for s in &sub_bps {
+                    let leaf = Address::generate(&env);
+                    expected.push((leaf.clone(), *share as i128 * *s as i128));
+                    sub.push_back(Child {
+                        share_bps: *s,
+                        node: Node::Beneficiary(leaf),
+                    });
+                }
+                children.push_back(Child {
+                    share_bps: *share,
+                    node: Node::Splitter(sub),
+                });
+            }
+        }
+        let tree = Node::Splitter(children);
+        let amount = 1 + (rng.next() as i128 * rng.next() as i128) % 1_000_000_000_000;
+        let credits = client.preview_split(&tree, &amount);
+
+        let total: i128 = credits.iter().map(|(_, a)| a).sum();
+        assert_eq!(
+            total, amount,
+            "case {case}: sum(payments) must equal the amount"
+        );
+        for (leaf, weight) in &expected {
+            let got = credits
+                .iter()
+                .find(|(a, _)| a == leaf)
+                .map(|(_, v)| v)
+                .unwrap_or(0);
+            let exact_times = amount * weight; // exact share * 10^8
+            let diff = (got * 100_000_000 - exact_times).abs();
+            // One unit of error per tree level at most (two levels here).
+            assert!(
+                diff < 2 * 100_000_000,
+                "case {case}: leaf off by more than the bound"
+            );
+        }
+    }
+}
+
+// ── Governed dust sweep ─────────────────────────────────────────────────────
+
+#[test]
+fn total_owed_tracks_distributions_and_claims() {
+    let env = Env::default();
+    let (root, members, producer) = band_tree(&env);
+    let h = Harness::new(&env, true, &root, 1_000_000);
+    h.distribute(10_001);
+    assert_eq!(h.client.total_owed(&h.token_id), 10_001);
+    h.client.claim(&producer, &h.token_id);
+    let left: i128 = members
+        .iter()
+        .map(|m| h.client.claimable(&m, &h.token_id))
+        .sum();
+    assert_eq!(h.client.total_owed(&h.token_id), left);
+    assert_eq!(
+        h.client.sweepable(&h.token_id),
+        0,
+        "distribution never strands dust"
+    );
+}
+
+#[test]
+fn sweep_moves_only_unowed_surplus_after_dormancy() {
+    use soroban_sdk::testutils::Ledger as _;
+    let env = Env::default();
+    let (root, members, producer) = band_tree(&env);
+    let h = Harness::new(&env, true, &root, 1_000_000);
+    let env = &h.client.env;
+    env.ledger().set_timestamp(1_000);
+    h.distribute(5_000);
+
+    // 37 units arrive outside `distribute`: owed to nobody.
+    StellarAssetClient::new(env, &h.token_id).mint(&h.client.address, &37);
+    assert_eq!(h.client.sweepable(&h.token_id), 37);
+
+    let treasury = Address::generate(env);
+    assert_eq!(
+        h.client.try_sweep_dust(&h.admin, &h.token_id, &treasury),
+        Err(Ok(Error::NotDormant))
+    );
+    assert_eq!(
+        h.client.try_sweep_dust(&h.payer, &h.token_id, &treasury),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    env.ledger()
+        .set_timestamp(1_000 + crate::DUST_SWEEP_DORMANCY_SECS);
+    assert_eq!(h.client.sweep_dust(&h.admin, &h.token_id, &treasury), 37);
+    assert_eq!(h.balance(&treasury), 37);
+    assert_eq!(
+        h.client.try_sweep_dust(&h.admin, &h.token_id, &treasury),
+        Err(Ok(Error::NothingToSweep))
+    );
+
+    // Owed balances are untouched and still claimable in full.
+    let claimed: i128 =
+        members.iter().map(|m| h.claim_if_any(&m)).sum::<i128>() + h.claim_if_any(&producer);
+    assert_eq!(claimed, 5_000);
+    assert_eq!(h.contract_balance(), 0);
+}
+
+#[test]
+fn a_claim_restarts_the_dormancy_clock() {
+    use soroban_sdk::testutils::Ledger as _;
+    let env = Env::default();
+    let (root, _members, producer) = band_tree(&env);
+    let h = Harness::new(&env, true, &root, 1_000_000);
+    let env = &h.client.env;
+    env.ledger().set_timestamp(10);
+    h.distribute(1_000);
+    StellarAssetClient::new(env, &h.token_id).mint(&h.client.address, &5);
+    env.ledger()
+        .set_timestamp(10 + crate::DUST_SWEEP_DORMANCY_SECS - 1);
+    h.client.claim(&producer, &h.token_id);
+    env.ledger()
+        .set_timestamp(10 + crate::DUST_SWEEP_DORMANCY_SECS + 1);
+    let treasury = Address::generate(env);
+    assert_eq!(
+        h.client.try_sweep_dust(&h.admin, &h.token_id, &treasury),
+        Err(Ok(Error::NotDormant))
     );
 }
