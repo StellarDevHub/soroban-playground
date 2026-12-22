@@ -59,6 +59,7 @@ members = [
     "contracts/energy-trading",
     "contracts/erc-721",
     "contracts/escrow",
+    "contracts/escrow-milestone",
     "contracts/file-notary",
     "contracts/flash-loan",
     "contracts/gaming-crafting",
