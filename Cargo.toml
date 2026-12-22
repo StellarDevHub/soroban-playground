@@ -76,6 +76,7 @@ members = [
     "contracts/lending-pool",
     "contracts/lending-protocol",
     "contracts/limit-order-book",
+    "contracts/liquid-staking",
     "contracts/loan-syndication",
     "contracts/lottery",
     "contracts/message-board",

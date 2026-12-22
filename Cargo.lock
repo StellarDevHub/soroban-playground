@@ -4766,6 +4766,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "soroban-liquid-staking"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk 21.7.7",
+]
+
+[[package]]
 name = "soroban-loan-syndication"
 version = "0.1.0"
 dependencies = [

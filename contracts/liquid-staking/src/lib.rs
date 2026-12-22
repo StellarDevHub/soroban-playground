@@ -3,13 +3,41 @@
 
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, symbol_short, token, Address, Env, Symbol, Vec, Map};
+use soroban_sdk::{contract, contracterror, contractimpl, symbol_short, token, Address, Env};
 
 const UNBONDING_PERIOD: u64 = 7 * 24 * 60 * 60; // 7 days in seconds
-const FLASH_LOAN_GUARD: u64 = 1;
+
+// ── Inflation-attack mitigation (ERC-4626 style) ────────────────────────────
+//
+// The classic first-depositor attack: stake 1 unit, donate a large amount so
+// one share is worth a fortune, and the next depositor's mint rounds down to
+// zero shares while their deposit is captured. Three defences apply here:
+//
+// 1. Virtual shares/assets: every conversion behaves as if VIRTUAL_SHARES
+//    shares and VIRTUAL_ASSETS assets already existed, so the share price can
+//    never be pushed arbitrarily high by a near-empty pool.
+// 2. Dead shares: the first stake must be at least MIN_INITIAL_DEPOSIT, and
+//    DEAD_SHARES of the shares it mints are locked forever, so the pool can
+//    never be drained back to a dust supply.
+// 3. Internal accounting: share price follows `total_pooled`, which only
+//    moves on stake/unstake/rewards. Tokens sent straight to the contract are
+//    ignored until `skim_surplus` folds them in, at most MAX_SKIM_BPS of the
+//    pool per epoch.
+
+/// Virtual share offset used in every share/asset conversion.
+pub const VIRTUAL_SHARES: i128 = 1;
+/// Virtual asset offset used in every share/asset conversion.
+pub const VIRTUAL_ASSETS: i128 = 1;
+/// Minimum size of the very first stake.
+pub const MIN_INITIAL_DEPOSIT: i128 = 1_000_000;
+/// Shares from the first stake that are locked permanently.
+pub const DEAD_SHARES: i128 = 1_000;
+/// Most of the pool a skim may add, in basis points, once per epoch.
+pub const MAX_SKIM_BPS: i128 = 100;
 
 // Error types
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[contracterror]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
     NotInitialized = 1,
@@ -23,6 +51,8 @@ pub enum Error {
     InvalidValidator = 9,
     SlashProtection = 10,
     FlashLoanReentry = 11,
+    InitialDepositTooSmall = 12,
+    SkimAlreadyDone = 13,
 }
 
 #[contract]
@@ -66,14 +96,19 @@ impl LiquidStaking {
         let total_pooled = storage_get_total_pooled(&env);
         let total_stoken = storage_get_total_stoken(&env);
 
-        let stoken_amount = if total_stoken == 0 || total_pooled == 0 {
-            amount
+        let first_stake = total_stoken == 0;
+        if first_stake && amount < MIN_INITIAL_DEPOSIT {
+            return Err(Error::InitialDepositTooSmall);
+        }
+
+        // sToken = amount * (total_stoken + V_s) / (total_pooled + V_a), rounded down.
+        let minted = assets_to_shares(amount, total_pooled, total_stoken)?;
+
+        // The first stake permanently locks DEAD_SHARES of what it mints.
+        let stoken_amount = if first_stake {
+            minted.checked_sub(DEAD_SHARES).ok_or(Error::ArithmeticOverflow)?
         } else {
-            // sToken = (amount * total_stoken) / total_pooled
-            amount.checked_mul(total_stoken)
-                .ok_or(Error::ArithmeticOverflow)?
-                .checked_div(total_pooled)
-                .ok_or(Error::ArithmeticOverflow)?
+            minted
         };
 
         if stoken_amount <= 0 {
@@ -84,10 +119,13 @@ impl LiquidStaking {
         let staker_balance = storage_get_stoken_balance(&env, &staker);
         storage_set_stoken_balance(&env, &staker, staker_balance.checked_add(stoken_amount).ok_or(Error::ArithmeticOverflow)?);
         storage_set_total_pooled(&env, total_pooled.checked_add(amount).ok_or(Error::ArithmeticOverflow)?);
-        storage_set_total_stoken(&env, total_stoken.checked_add(stoken_amount).ok_or(Error::ArithmeticOverflow)?);
+        storage_set_total_stoken(&env, total_stoken.checked_add(minted).ok_or(Error::ArithmeticOverflow)?);
+        if first_stake {
+            storage_set_dead_shares(&env, DEAD_SHARES);
+        }
 
         env.events()
-            .publish((symbol_short!("stake"),), (&staker, &amount, &stoken_amount));
+            .publish((symbol_short!("stake"),), (&staker, amount, stoken_amount));
 
         Ok(stoken_amount)
     }
@@ -119,7 +157,7 @@ impl LiquidStaking {
         storage_set_unbonding(&env, unbond_id, &staker, stoken_amount, unlock_time);
 
         env.events()
-            .publish((symbol_short!("queueu"),), (&staker, &unbond_id, &unlock_time));
+            .publish((symbol_short!("queueu"),), (&staker, unbond_id, unlock_time));
 
         Ok(unbond_id)
     }
@@ -149,10 +187,7 @@ impl LiquidStaking {
             return Err(Error::InsufficientLiquidity);
         }
 
-        let asset_amount = stoken_amount.checked_mul(total_pooled)
-            .ok_or(Error::ArithmeticOverflow)?
-            .checked_div(total_stoken)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let asset_amount = shares_to_assets(stoken_amount, total_pooled, total_stoken)?;
 
         if asset_amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -173,7 +208,7 @@ impl LiquidStaking {
         token_client.transfer(&env.current_contract_address(), &staker, &asset_amount);
 
         env.events()
-            .publish((symbol_short!("claim"),), (&staker, &unbond_id, &asset_amount));
+            .publish((symbol_short!("claim"),), (&staker, unbond_id, asset_amount));
 
         Ok(asset_amount)
     }
@@ -206,10 +241,7 @@ impl LiquidStaking {
             return Err(Error::InsufficientLiquidity);
         }
 
-        let base_assets = stoken_amount.checked_mul(total_pooled)
-            .ok_or(Error::ArithmeticOverflow)?
-            .checked_div(total_stoken)
-            .ok_or(Error::ArithmeticOverflow)?;
+        let base_assets = shares_to_assets(stoken_amount, total_pooled, total_stoken)?;
 
         if base_assets <= 0 {
             return Err(Error::InvalidAmount);
@@ -246,7 +278,7 @@ impl LiquidStaking {
         token_client.transfer(&env.current_contract_address(), &staker, &asset_amount);
 
         env.events()
-            .publish((symbol_short!("unsta"),), (&staker, &stoken_amount, &asset_amount, &fee));
+            .publish((symbol_short!("unsta"),), (&staker, stoken_amount, asset_amount, fee));
 
         Ok(asset_amount)
     }
@@ -275,7 +307,7 @@ impl LiquidStaking {
         storage_set_epoch(&env, epoch.checked_add(1).ok_or(Error::ArithmeticOverflow)?);
 
         env.events()
-            .publish((symbol_short!("epoch"),), (&epoch, &reward_amount, &new_total));
+            .publish((symbol_short!("epoch"),), (epoch, reward_amount, new_total));
 
         Ok(())
     }
@@ -287,17 +319,65 @@ impl LiquidStaking {
         let total_pooled = storage_get_total_pooled(&env);
         let total_stoken = storage_get_total_stoken(&env);
 
-        if total_stoken <= 0 {
-            return Ok(1_000_000_000); // 1.0 in 9 decimals
-        }
-
-        // Rate = total_pooled / total_stoken (scaled by 1e9)
-        let rate = total_pooled.checked_mul(1_000_000_000)
+        // Rate = (total_pooled + V_a) / (total_stoken + V_s), scaled by 1e9.
+        let rate = total_pooled
+            .checked_add(VIRTUAL_ASSETS)
             .ok_or(Error::ArithmeticOverflow)?
-            .checked_div(total_stoken)
+            .checked_mul(1_000_000_000)
+            .ok_or(Error::ArithmeticOverflow)?
+            .checked_div(total_stoken.checked_add(VIRTUAL_SHARES).ok_or(Error::ArithmeticOverflow)?)
             .ok_or(Error::ArithmeticOverflow)?;
 
         Ok(rate)
+    }
+
+    /// Fold tokens sent straight to the contract into the pool, bounded.
+    ///
+    /// Direct transfers do not change `total_pooled`, so they cannot move the
+    /// share price on their own. This admin call adds at most MAX_SKIM_BPS of
+    /// the current pool, once per epoch; anything above that stays outside
+    /// the accounting. Returns the amount added.
+    pub fn skim_surplus(env: Env) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        storage_get_admin(&env).require_auth();
+
+        let epoch = storage_get_epoch(&env);
+        if storage_get_last_skim_epoch(&env) == Some(epoch) {
+            return Err(Error::SkimAlreadyDone);
+        }
+
+        let total_pooled = storage_get_total_pooled(&env);
+        let token_client = token::Client::new(&env, &storage_get_staking_token(&env));
+        let balance = token_client.balance(&env.current_contract_address());
+        let surplus = balance.checked_sub(total_pooled).ok_or(Error::ArithmeticOverflow)?;
+        if surplus <= 0 {
+            return Ok(0);
+        }
+
+        let cap = total_pooled
+            .checked_mul(MAX_SKIM_BPS)
+            .ok_or(Error::ArithmeticOverflow)?
+            / 10_000;
+        let skimmed = if surplus < cap { surplus } else { cap };
+
+        storage_set_total_pooled(&env, total_pooled.checked_add(skimmed).ok_or(Error::ArithmeticOverflow)?);
+        storage_set_last_skim_epoch(&env, epoch);
+
+        env.events()
+            .publish((symbol_short!("skim"),), (epoch, surplus, skimmed));
+
+        Ok(skimmed)
+    }
+
+    /// Shares locked forever by the first stake.
+    pub fn dead_shares(env: Env) -> i128 {
+        storage_get_dead_shares(&env)
+    }
+
+    /// Assets currently redeemable for `shares` (before unstake fees).
+    pub fn preview_redeem(env: Env, shares: i128) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        shares_to_assets(shares, storage_get_total_pooled(&env), storage_get_total_stoken(&env))
     }
 
     /// Get sToken balance for address
@@ -319,6 +399,24 @@ impl LiquidStaking {
     pub fn current_epoch(env: Env) -> u64 {
         storage_get_epoch(&env)
     }
+}
+
+/// shares = assets × (total_shares + V_s) / (total_assets + V_a), rounded down.
+fn assets_to_shares(assets: i128, total_assets: i128, total_shares: i128) -> Result<i128, Error> {
+    assets
+        .checked_mul(total_shares.checked_add(VIRTUAL_SHARES).ok_or(Error::ArithmeticOverflow)?)
+        .ok_or(Error::ArithmeticOverflow)?
+        .checked_div(total_assets.checked_add(VIRTUAL_ASSETS).ok_or(Error::ArithmeticOverflow)?)
+        .ok_or(Error::ArithmeticOverflow)
+}
+
+/// assets = shares × (total_assets + V_a) / (total_shares + V_s), rounded down.
+fn shares_to_assets(shares: i128, total_assets: i128, total_shares: i128) -> Result<i128, Error> {
+    shares
+        .checked_mul(total_assets.checked_add(VIRTUAL_ASSETS).ok_or(Error::ArithmeticOverflow)?)
+        .ok_or(Error::ArithmeticOverflow)?
+        .checked_div(total_shares.checked_add(VIRTUAL_SHARES).ok_or(Error::ArithmeticOverflow)?)
+        .ok_or(Error::ArithmeticOverflow)
 }
 
 fn ensure_initialized(env: &Env) -> Result<(), Error> {
@@ -465,75 +563,30 @@ fn storage_get_flash_guard(env: &Env) -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-mod test {
-    use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
-
-    #[test]
-    fn test_initialization() {
-        let env = soroban_sdk::Env::default();
-        let admin = Address::random(&env);
-        let token = Address::random(&env);
-
-        env.mock_all_auths();
-
-        assert_eq!(
-            LiquidStaking::initialize(env.clone(), admin.clone(), token.clone()),
-            Ok(())
-        );
-        assert_eq!(LiquidStaking::total_pooled(env.clone()), 0);
-        assert_eq!(LiquidStaking::total_stoken(env.clone()), 0);
-    }
-
-    #[test]
-    fn test_exchange_rate_increases() {
-        let env = soroban_sdk::Env::default();
-        let admin = Address::random(&env);
-        let staker = Address::random(&env);
-        let token = Address::random(&env);
-
-        env.mock_all_auths();
-
-        LiquidStaking::initialize(env.clone(), admin.clone(), token.clone()).unwrap();
-        let initial_rate = LiquidStaking::exchange_rate(env.clone()).unwrap();
-
-        LiquidStaking::accrue_epoch_rewards(env.clone(), 100).unwrap();
-        let new_rate = LiquidStaking::exchange_rate(env.clone()).unwrap();
-
-        assert!(new_rate >= initial_rate);
-    }
-
-    #[test]
-    fn test_unbonding_cooldown() {
-        let env = soroban_sdk::Env::default();
-        let admin = Address::random(&env);
-        let staker = Address::random(&env);
-        let token = Address::random(&env);
-
-        env.mock_all_auths();
-
-        LiquidStaking::initialize(env.clone(), admin.clone(), token.clone()).unwrap();
-
-        // Try to claim immediately - should fail
-        let err = LiquidStaking::claim_unbond(env.clone(), staker.clone(), 0);
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn test_instant_unstake_fee() {
-        let env = soroban_sdk::Env::default();
-        let admin = Address::random(&env);
-        let token = Address::random(&env);
-
-        env.mock_all_auths();
-
-        LiquidStaking::initialize(env.clone(), admin.clone(), token.clone()).unwrap();
-
-        // Accrue rewards to establish rate
-        LiquidStaking::accrue_epoch_rewards(env.clone(), 50).unwrap();
-
-        let rate = LiquidStaking::exchange_rate(env.clone()).unwrap();
-        assert!(rate > 1_000_000_000);
-    }
+fn storage_get_dead_shares(env: &Env) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&symbol_short!("dead"))
+        .unwrap_or(0)
 }
+
+fn storage_set_dead_shares(env: &Env, shares: i128) {
+    env.storage()
+        .persistent()
+        .set(&symbol_short!("dead"), &shares);
+}
+
+fn storage_get_last_skim_epoch(env: &Env) -> Option<u64> {
+    env.storage()
+        .persistent()
+        .get(&symbol_short!("skimep"))
+}
+
+fn storage_set_last_skim_epoch(env: &Env, epoch: u64) {
+    env.storage()
+        .persistent()
+        .set(&symbol_short!("skimep"), &epoch);
+}
+
+#[cfg(test)]
+mod test;
