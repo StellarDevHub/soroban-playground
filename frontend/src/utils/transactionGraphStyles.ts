@@ -28,6 +28,7 @@ export function createEdgeStyle(
     style: {
       stroke: color,
       strokeWidth,
+      strokeDasharray: strokeWidth >= 3 ? "" : strokeWidth >= 2 ? "7 3" : "2 3",
     },
     labelStyle: {
       fill: color,

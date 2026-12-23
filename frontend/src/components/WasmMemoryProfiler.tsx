@@ -442,6 +442,7 @@ export default function WasmMemoryProfiler({
           </div>
 
           <MemoryHeatmapCanvas segments={segments} />
+          <p className="text-[11px] text-slate-400">Allocation segments are listed with names and percentages below; the heatmap is a visual overview, not the only way to distinguish memory regions.</p>
 
           <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
             {segments.map((segment) => (

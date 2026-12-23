@@ -2,6 +2,8 @@ import * as freighterApi from "@stellar/freighter-api";
 import { ConnectResult, SignTransactionOptions, WalletAdapter } from "./types";
 
 export class FreighterAdapter implements WalletAdapter {
+  private connectedAddress: string | null = null;
+  private connectedNetwork: string | null = null;
   id = "freighter" as const;
   name = "Freighter";
   description =
@@ -101,6 +103,8 @@ export class FreighterAdapter implements WalletAdapter {
       // Fall back to default
     }
 
+    this.connectedAddress = address;
+    this.connectedNetwork = network;
     return {
       address,
       network,
@@ -110,12 +114,25 @@ export class FreighterAdapter implements WalletAdapter {
 
   async disconnect(): Promise<void> {
     // Freighter doesn't require explicit remote disconnect
+    this.connectedAddress = null;
+    this.connectedNetwork = null;
   }
 
   async signTransaction(
     xdr: string,
     options?: SignTransactionOptions,
   ): Promise<string | null> {
+    const [addressResult, currentNetwork] = await Promise.all([
+      freighterApi.getAddress(),
+      this.getNetwork(),
+    ]);
+    const expectedAddress = options?.accountToSign ?? this.connectedAddress;
+    if (!addressResult?.address || (expectedAddress && addressResult.address !== expectedAddress)) {
+      throw new Error("Freighter account changed. Reconnect and review the active account before signing.");
+    }
+    if (this.connectedNetwork && currentNetwork && currentNetwork !== this.connectedNetwork) {
+      throw new Error("Freighter network changed. Reconnect and review the active network before signing.");
+    }
     const networkPassphrase =
       options?.networkPassphrase ?? "Test SDF Network ; November 2015";
     const result = await freighterApi.signTransaction(xdr, {

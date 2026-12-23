@@ -22,6 +22,7 @@ import type {
   VpQrPayload,
   QrCodeResult,
 } from "@/types/did";
+import QRCode from "qrcode";
 
 // ---------------------------------------------------------------------------
 // 1. VP Token builder
@@ -102,20 +103,23 @@ export function generateQrSvg(
   const quietZone = opts.quietZone ?? 4;
 
   const bytes = encodeUtf8(text);
-  const { version, ecLevel } = pickVersion(bytes.length);
-  const bits = buildDataBits(bytes, version, ecLevel);
-  const withEcc = appendEcc(bits, version, ecLevel);
-  const { matrix, reserved, size: modules } = placeModules(withEcc, version);
-  const masked = applyBestMask(matrix, reserved, modules, ecLevel);
+  // Dense, single-frame VP QR codes are unreliable on commodity cameras. Keep
+  // the encoder within a practical display density instead of emitting codes
+  // that are technically valid but difficult to scan.
+  if (bytes.length > 1800) {
+    throw new Error("VP token too long for QR version scannable density limit (1800 UTF-8 bytes). Shorten the presentation or split it before sharing.");
+  }
+  const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
+  const modules = qr.modules.size;
 
   const totalModules = modules + quietZone * 2;
-  const cellSize = Math.floor((opts.size ?? 256) / totalModules);
-  const svgSize = totalModules * cellSize;
+  const svgSize = Math.max(totalModules, opts.size ?? 256);
+  const cellSize = svgSize / totalModules;
 
   let rects = "";
   for (let r = 0; r < modules; r++) {
     for (let c = 0; c < modules; c++) {
-      if (masked[r][c]) {
+      if (qr.modules.get(r, c)) {
         const x = (c + quietZone) * cellSize;
         const y = (r + quietZone) * cellSize;
         rects += `<rect x="${x}" y="${y}" width="${cellSize}" height="${cellSize}" fill="${darkColor}"/>`;
