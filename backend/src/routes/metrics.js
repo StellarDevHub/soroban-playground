@@ -3,6 +3,7 @@ import client from 'prom-client';
 import { oracleLockRegistry } from '../services/oracle/lockMetrics.js';
 import { tieredCacheMetrics } from '../services/multiLevelCache.js';
 import { kafkaConsumerRegistry } from '../metrics/kafkaConsumerMetrics.js';
+import { storageMetricsRegistry } from '../services/storageService.js';
 import { metricsAuthMiddleware } from '../telemetry/middleware.js';
 import {
   feeCalibrationRegistry,
@@ -370,6 +371,7 @@ router.get('/', metricsAuthMiddleware(), async (req, res) => {
       register,
       oracleLockRegistry,
       kafkaConsumerRegistry,
+      storageMetricsRegistry,
       feeCalibrationRegistry,
     ]).metrics();
     res.end(merged);
