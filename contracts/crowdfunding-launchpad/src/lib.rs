@@ -17,10 +17,22 @@
 //! Consecutive purchases from the same account within `cooldown_ledgers`
 //! ledgers are rejected.
 //!
-//! ## Escrow & Refunds
-//! Contributions are held in the contract until the campaign deadline.
-//! If the soft-cap is not reached by deadline, every contributor can call
-//! `refund` to recover their exact deposit.
+//! ## Escrow & Refunds (pull payments, #2320)
+//! Contributions are transferred into the contract and held in escrow.
+//! Refunds are never pushed in a loop: `finalize` records a refund pool and
+//! every contributor withdraws their own share with `claim_refund`, so a
+//! reverting or expensive receiver can only fail its own claim.
+//!
+//! - Soft-cap missed: each contributor reclaims their full contribution.
+//! - Oversubscribed (the final tranche pushed `total_raised` past the
+//!   hard-cap): the excess is refunded pro-rata to *every* contributor,
+//!   `contribution * excess / total_raised`, rounded down. Each share depends
+//!   only on the snapshot taken at `finalize`, never on claim order; the
+//!   rounding remainder (less than one unit per contributor) stays in the pool.
+//!
+//! Claims stay open for `REFUND_CLAIM_WINDOW_LEDGERS` after finalization.
+//! Afterwards the admin can `sweep_unclaimed` the rest of the pool (unclaimed
+//! shares plus the rounding remainder) to the treasury.
 //!
 //! ## Dynamic Pricing
 //! Price per token (in stroops) increases linearly with total raised:
@@ -32,7 +44,8 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Map, Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, Map,
+    Symbol,
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -43,6 +56,8 @@ const WL_CAP_BPS: i128 = 1_000;
 const PUBLIC_CAP_BPS: i128 = 500;
 /// Basis-point denominator.
 const BPS_DEN: i128 = 10_000;
+/// How long refunds can be claimed after finalization (~7 days at 5 s/ledger).
+pub const REFUND_CLAIM_WINDOW_LEDGERS: u32 = 120_960;
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
@@ -51,6 +66,9 @@ const KEY_STATE: Symbol = symbol_short!("STATE");
 const KEY_CONTRIB: Symbol = symbol_short!("CONTRIB");
 const KEY_COOLDOWN: Symbol = symbol_short!("COOLDOWN");
 const KEY_WHITELIST: Symbol = symbol_short!("WL");
+const KEY_REFUND_POOL: Symbol = symbol_short!("RPOOL");
+const KEY_CLAIMED: Symbol = symbol_short!("CLAIMED");
+const KEY_TREASURY: Symbol = symbol_short!("TREASURY");
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -109,6 +127,26 @@ pub struct State {
     pub total_tokens_sold: i128,
 }
 
+/// Refund pool snapshot taken at `finalize` (#2320).
+///
+/// A contributor's share is `contribution * refundable / total_at_close`;
+/// for a failed raise `refundable == total_at_close`, so the share is the
+/// full contribution.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundPool {
+    /// Total amount owed back to contributors.
+    pub refundable: i128,
+    /// `total_raised` when the campaign was finalized.
+    pub total_at_close: i128,
+    /// Last ledger on which refunds can be claimed.
+    pub claim_deadline_ledger: u32,
+    /// Sum of all refunds claimed so far.
+    pub claimed_total: i128,
+    /// Set once the unclaimed remainder has been swept to the treasury.
+    pub swept: bool,
+}
+
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 #[contracterror]
@@ -143,6 +181,12 @@ pub enum Error {
     /// Campaign is not in the expected phase for this operation.
     WrongPhase = 15,
     Overflow = 16,
+    /// The refund claim window has closed (or the pool was swept).
+    ClaimWindowClosed = 17,
+    /// The refund claim window is still open; cannot sweep yet.
+    ClaimWindowOpen = 18,
+    /// The refund pool was already swept, or nothing is left in it.
+    NothingToSweep = 19,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -337,18 +381,15 @@ impl CrowdfundingLaunchpad {
             .checked_div(price)
             .ok_or(Error::Overflow)?;
 
-        // ── Clamp to remaining hard-cap ──────────────────────────────────────
-        let remaining = config.hard_cap - state.total_raised;
-        let clamped_amount = if amount > remaining {
-            remaining
-        } else {
-            amount
-        };
-
         // ── Transfer payment into escrow (this contract) ─────────────────────
-        // In a real deployment: transfer payment_token from contributor to env.current_contract_address()
-        // For testability we emit the event and track internally.
-        let _ = clamped_amount; // used below
+        // The full amount is taken, even when it pushes `total_raised` past
+        // the hard-cap: the excess is refunded pro-rata to every contributor
+        // after `finalize` (see `claim_refund`), not just to this one.
+        token::Client::new(&env, &config.payment_token).transfer(
+            &contributor,
+            &env.current_contract_address(),
+            &amount,
+        );
 
         // ── Update state ─────────────────────────────────────────────────────
         state.total_raised = state
@@ -411,8 +452,14 @@ impl CrowdfundingLaunchpad {
             return Ok(state.phase);
         }
 
+        let claim_deadline_ledger = ledger.saturating_add(REFUND_CLAIM_WINDOW_LEDGERS);
         if state.total_raised >= config.soft_cap {
             state.phase = Phase::Finalized;
+            // Oversubscribed: the excess over the hard-cap is owed back pro-rata.
+            let excess = state.total_raised - config.hard_cap;
+            if excess > 0 {
+                Self::open_refund_pool(&env, excess, state.total_raised, claim_deadline_ledger);
+            }
             env.events().publish(
                 (symbol_short!("finalize"),),
                 (state.total_raised, state.total_tokens_sold),
@@ -424,6 +471,15 @@ impl CrowdfundingLaunchpad {
             );
         } else {
             state.phase = Phase::Refunding;
+            // Failed raise: everything is owed back.
+            if state.total_raised > 0 {
+                Self::open_refund_pool(
+                    &env,
+                    state.total_raised,
+                    state.total_raised,
+                    claim_deadline_ledger,
+                );
+            }
             env.events().publish(
                 (symbol_short!("refunding"),),
                 (state.total_raised, config.soft_cap),
@@ -434,45 +490,106 @@ impl CrowdfundingLaunchpad {
         Ok(state.phase)
     }
 
-    // ── Refund ───────────────────────────────────────────────────────────────
+    // ── Refunds (pull payments, #2320) ───────────────────────────────────────
 
-    /// Claim a full refund if the campaign is in Refunding phase.
+    /// Claim a full refund if the campaign failed (Refunding phase).
     ///
-    /// Returns the exact amount contributed (no deduction).
+    /// Kept for compatibility; equivalent to `claim_refund` in that phase.
     pub fn refund(env: Env, contributor: Address) -> Result<i128, Error> {
         contributor.require_auth();
+        let state: State = env
+            .storage()
+            .instance()
+            .get(&KEY_STATE)
+            .ok_or(Error::NotInitialized)?;
+        if state.phase != Phase::Refunding {
+            return Err(Error::SoftCapMet);
+        }
+        Self::claim(&env, &contributor)
+    }
 
-        let _config: Config = env
+    /// Withdraw the caller's own refund: the full contribution after a failed
+    /// raise, or their pro-rata share of the excess after an oversubscribed
+    /// one. Each contributor claims independently; nothing loops over
+    /// receivers, so one failing receiver cannot block anyone else.
+    pub fn claim_refund(env: Env, contributor: Address) -> Result<i128, Error> {
+        contributor.require_auth();
+        Self::claim(&env, &contributor)
+    }
+
+    /// Sweep everything left in the refund pool (unclaimed shares and the
+    /// rounding remainder) to the treasury once the claim window has closed.
+    /// Admin only.
+    pub fn sweep_unclaimed(env: Env, caller: Address) -> Result<i128, Error> {
+        caller.require_auth();
+        let config: Config = env
             .storage()
             .instance()
             .get(&KEY_CONFIG)
             .ok_or(Error::NotInitialized)?;
-        let state: State = env.storage().instance().get(&KEY_STATE).unwrap();
-
-        if state.phase != Phase::Refunding {
-            return Err(Error::SoftCapMet);
+        if caller != config.admin {
+            return Err(Error::Unauthorized);
         }
-
-        let mut contributions: Map<Address, i128> = env
+        let mut pool: RefundPool = env
             .storage()
             .instance()
-            .get(&KEY_CONTRIB)
-            .unwrap_or_else(|| Map::new(&env));
+            .get(&KEY_REFUND_POOL)
+            .ok_or(Error::NothingToSweep)?;
+        if pool.swept {
+            return Err(Error::NothingToSweep);
+        }
+        if env.ledger().sequence() <= pool.claim_deadline_ledger {
+            return Err(Error::ClaimWindowOpen);
+        }
 
-        let amount = contributions
-            .get(contributor.clone())
-            .filter(|&v| v > 0)
-            .ok_or(Error::NothingToRefund)?;
+        let amount = pool.refundable - pool.claimed_total;
+        pool.swept = true;
+        env.storage().instance().set(&KEY_REFUND_POOL, &pool);
 
-        // Zero out before transferring (checks-effects-interactions)
-        contributions.set(contributor.clone(), 0i128);
-        env.storage().instance().set(&KEY_CONTRIB, &contributions);
-
-        // In production: transfer payment_token from contract to contributor
+        let treasury = Self::treasury_of(&env, &config);
+        if amount > 0 {
+            token::Client::new(&env, &config.payment_token).transfer(
+                &env.current_contract_address(),
+                &treasury,
+                &amount,
+            );
+        }
         env.events()
-            .publish((symbol_short!("refund"),), (contributor, amount));
-
+            .publish((symbol_short!("sweep"),), (treasury, amount));
         Ok(amount)
+    }
+
+    /// Set where swept refunds go (defaults to the admin). Admin only.
+    pub fn set_treasury(env: Env, caller: Address, treasury: Address) -> Result<(), Error> {
+        caller.require_auth();
+        let config: Config = env
+            .storage()
+            .instance()
+            .get(&KEY_CONFIG)
+            .ok_or(Error::NotInitialized)?;
+        if caller != config.admin {
+            return Err(Error::Unauthorized);
+        }
+        env.storage().instance().set(&KEY_TREASURY, &treasury);
+        env.events()
+            .publish((symbol_short!("treasury"),), treasury);
+        Ok(())
+    }
+
+    /// The refund pool, once the campaign has been finalized with refunds owed.
+    pub fn get_refund_pool(env: Env) -> Option<RefundPool> {
+        env.storage().instance().get(&KEY_REFUND_POOL)
+    }
+
+    /// What `account` can still claim (0 when nothing is owed or already claimed).
+    pub fn claimable_refund(env: Env, account: Address) -> i128 {
+        let pool: Option<RefundPool> = env.storage().instance().get(&KEY_REFUND_POOL);
+        match pool {
+            Some(pool) if !pool.swept && !Self::has_claimed(&env, &account) => {
+                Self::share_of(&env, &pool, &account).unwrap_or(0)
+            }
+            _ => 0,
+        }
     }
 
     // ── Read-only ─────────────────────────────────────────────────────────────
@@ -525,6 +642,107 @@ impl CrowdfundingLaunchpad {
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────────
+
+    fn open_refund_pool(
+        env: &Env,
+        refundable: i128,
+        total_at_close: i128,
+        claim_deadline_ledger: u32,
+    ) {
+        let pool = RefundPool {
+            refundable,
+            total_at_close,
+            claim_deadline_ledger,
+            claimed_total: 0,
+            swept: false,
+        };
+        env.storage().instance().set(&KEY_REFUND_POOL, &pool);
+        env.events().publish(
+            (symbol_short!("rpool"),),
+            (refundable, total_at_close, claim_deadline_ledger),
+        );
+    }
+
+    /// `contribution * refundable / total_at_close`, rounded down. Depends only
+    /// on the snapshot, so it is the same whatever order contributors claim in,
+    /// and the shares can never add up to more than `refundable`.
+    fn share_of(env: &Env, pool: &RefundPool, account: &Address) -> Result<i128, Error> {
+        let contributions: Map<Address, i128> = env
+            .storage()
+            .instance()
+            .get(&KEY_CONTRIB)
+            .unwrap_or_else(|| Map::new(env));
+        let contribution = contributions.get(account.clone()).unwrap_or(0);
+        if contribution <= 0 || pool.total_at_close <= 0 {
+            return Ok(0);
+        }
+        contribution
+            .checked_mul(pool.refundable)
+            .ok_or(Error::Overflow)?
+            .checked_div(pool.total_at_close)
+            .ok_or(Error::Overflow)
+    }
+
+    fn has_claimed(env: &Env, account: &Address) -> bool {
+        let claimed: Map<Address, bool> = env
+            .storage()
+            .instance()
+            .get(&KEY_CLAIMED)
+            .unwrap_or_else(|| Map::new(env));
+        claimed.get(account.clone()).unwrap_or(false)
+    }
+
+    fn claim(env: &Env, contributor: &Address) -> Result<i128, Error> {
+        let config: Config = env
+            .storage()
+            .instance()
+            .get(&KEY_CONFIG)
+            .ok_or(Error::NotInitialized)?;
+        let mut pool: RefundPool = env
+            .storage()
+            .instance()
+            .get(&KEY_REFUND_POOL)
+            .ok_or(Error::NothingToRefund)?;
+        if pool.swept || env.ledger().sequence() > pool.claim_deadline_ledger {
+            return Err(Error::ClaimWindowClosed);
+        }
+        if Self::has_claimed(env, contributor) {
+            return Err(Error::NothingToRefund);
+        }
+        let amount = Self::share_of(env, &pool, contributor)?;
+        if amount <= 0 {
+            return Err(Error::NothingToRefund);
+        }
+
+        // Effects before the transfer (checks-effects-interactions). If the
+        // transfer reverts, the whole call reverts with it and only this
+        // contributor is affected.
+        let mut claimed: Map<Address, bool> = env
+            .storage()
+            .instance()
+            .get(&KEY_CLAIMED)
+            .unwrap_or_else(|| Map::new(env));
+        claimed.set(contributor.clone(), true);
+        env.storage().instance().set(&KEY_CLAIMED, &claimed);
+        pool.claimed_total = pool.claimed_total.checked_add(amount).ok_or(Error::Overflow)?;
+        env.storage().instance().set(&KEY_REFUND_POOL, &pool);
+
+        token::Client::new(env, &config.payment_token).transfer(
+            &env.current_contract_address(),
+            contributor,
+            &amount,
+        );
+        env.events()
+            .publish((symbol_short!("refund"),), (contributor.clone(), amount));
+        Ok(amount)
+    }
+
+    fn treasury_of(env: &Env, config: &Config) -> Address {
+        env.storage()
+            .instance()
+            .get(&KEY_TREASURY)
+            .unwrap_or_else(|| config.admin.clone())
+    }
 
     /// Compute the current price using the linear bonding curve.
     ///
