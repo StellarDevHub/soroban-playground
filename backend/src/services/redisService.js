@@ -2,6 +2,7 @@ import Redis from 'ioredis';
 import dotenv from 'dotenv';
 import { LRUCache } from 'lru-cache';
 import { TOKEN_BUCKET_LUA, tokenBucketStep } from './tokenBucket.js';
+import { assertRateLimiterKeyColocation } from './rateLimitStrategies.js';
 
 dotenv.config();
 
@@ -146,6 +147,11 @@ class RedisService {
         clusterRetryStrategy: baseOptions.retryStrategy,
       });
       console.log('Initializing Redis Cluster with nodes:', clusterNodes);
+      // Cluster mode only: a hash-tagging mistake in any rate-limiter key
+      // family would surface as CROSSSLOT errors (or silently un-colocated
+      // keys during a slot migration) only in production traffic. Fail fast
+      // at startup instead.
+      assertRateLimiterKeyColocation();
     } else {
       client = new Redis(url, baseOptions);
     }

@@ -41,6 +41,52 @@ const SANDBOX_PIDS_LIMIT = Number.parseInt(
   10
 );
 const SANDBOX_USER = process.env.COMPILE_SANDBOX_USER || '1000:1000';
+// A hostile submission that writes unbounded stdout/stderr can fill the pipe
+// buffer between the child and this process; once the pipe is full and
+// nobody is reading past the cap, the child blocks on write() forever,
+// defeating the wall-clock timeout below it (the child never exits, but it
+// also never *runs* long enough to hit a CPU-based limit). Capping bytes and
+// killing on breach closes that gap independently of the timeout.
+const SANDBOX_OUTPUT_BYTE_CAP = Number.parseInt(
+  process.env.COMPILE_SANDBOX_OUTPUT_BYTE_CAP || String(2 * 1024 * 1024),
+  10
+);
+
+// Admission scoring (#2352): cheap, pre-compilation signal used to route a
+// submission to the small-interactive pool or the separate batch pool, so one
+// expensive crate graph can't occupy an interactive worker slot for the
+// duration of a large build and starve small, fast requests behind it.
+const ADMISSION_COMPLEXITY_THRESHOLD = Number.parseInt(
+  process.env.COMPILE_ADMISSION_COMPLEXITY_THRESHOLD || '20000',
+  10
+);
+// Each extra declared dependency pulls in its own crate graph, which costs
+// far more compile time than the same number of source bytes would.
+const ADMISSION_BYTES_PER_DEPENDENCY = 5000;
+
+/**
+ * Cheap, pre-compilation complexity score for admission scoring. Only looks
+ * at signals available before `cargo build` ever runs: source size and
+ * declared dependency count.
+ */
+export function estimateCompilationComplexity({ source = '', dependencies = {} } = {}) {
+  const sourceBytes = Buffer.byteLength(String(source || ''), 'utf8');
+  const dependencyCount =
+    dependencies && typeof dependencies === 'object'
+      ? Object.keys(dependencies).length
+      : 0;
+  return sourceBytes + dependencyCount * ADMISSION_BYTES_PER_DEPENDENCY;
+}
+
+/**
+ * Classifies a complexity score into the queue/pool it should be admitted to.
+ */
+export function classifyCompilationAdmission(
+  score,
+  threshold = ADMISSION_COMPLEXITY_THRESHOLD
+) {
+  return score > threshold ? 'batch' : 'interactive';
+}
 
 /**
  * Validates and hardens a Cargo.toml string so untrusted contracts cannot
@@ -249,6 +295,7 @@ async function runDockerCompile({
   timeoutMs,
   memoryMb,
   cpuCores,
+  outputByteCap = SANDBOX_OUTPUT_BYTE_CAP,
 }) {
   const args = buildDockerArgs({ workspaceDir, memoryMb, cpuCores });
 
@@ -265,8 +312,10 @@ async function runDockerCompile({
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let outputCapped = false;
     let containerId = null;
     let memoryPeakBytes = 0;
+    let outputBytes = 0;
 
     const interval = setInterval(() => {
       memoryPeakBytes = Math.max(memoryPeakBytes, process.memoryUsage().rss);
@@ -293,12 +342,27 @@ async function runDockerCompile({
       setTimeout(hardKill, KILL_GRACE_MS).unref?.();
     }, timeoutMs);
 
+    const checkOutputCap = (chunkLength) => {
+      outputBytes += chunkLength;
+      if (outputBytes > outputByteCap && !outputCapped) {
+        outputCapped = true;
+        // Kill immediately (no grace period): a process still writing past
+        // the cap is either hostile or broken, and waiting risks the pipe
+        // filling and the write()/our 'data' handler deadlocking first.
+        hardKill();
+      }
+    };
+
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
-      containerId ||= parseContainerId(stdout);
+      checkOutputCap(chunk.length);
+      if (!outputCapped) {
+        stdout += chunk.toString();
+        containerId ||= parseContainerId(stdout);
+      }
     });
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString();
+      checkOutputCap(chunk.length);
+      if (!outputCapped) stderr += chunk.toString();
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -308,6 +372,14 @@ async function runDockerCompile({
     child.on('close', (code) => {
       clearTimeout(timer);
       clearInterval(interval);
+      if (outputCapped) {
+        reject(
+          new Error(
+            `Compilation output exceeded ${outputByteCap} bytes and was terminated`
+          )
+        );
+        return;
+      }
       if (timedOut) {
         reject(new Error(`Compilation timed out after ${timeoutMs}ms`));
         return;
@@ -333,6 +405,7 @@ function runProcessCompile({
   memoryMb,
   cpuCores,
   useLimitWrapper,
+  outputByteCap = SANDBOX_OUTPUT_BYTE_CAP,
 }) {
   const wrappedCommand = useLimitWrapper
     ? buildProcessLimitWrapper({ memoryMb, cpuCores })
@@ -370,7 +443,9 @@ function runProcessCompile({
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let outputCapped = false;
     let memoryPeakBytes = 0;
+    let outputBytes = 0;
 
     const interval = setInterval(() => {
       memoryPeakBytes = Math.max(memoryPeakBytes, process.memoryUsage().rss);
@@ -384,11 +459,21 @@ function runProcessCompile({
       setTimeout(hardKill, KILL_GRACE_MS).unref?.();
     }, timeoutMs);
 
+    const checkOutputCap = (chunkLength) => {
+      outputBytes += chunkLength;
+      if (outputBytes > outputByteCap && !outputCapped) {
+        outputCapped = true;
+        hardKill();
+      }
+    };
+
     child.stdout?.on('data', (chunk) => {
-      stdout += chunk.toString();
+      checkOutputCap(chunk.length);
+      if (!outputCapped) stdout += chunk.toString();
     });
     child.stderr?.on('data', (chunk) => {
-      stderr += chunk.toString();
+      checkOutputCap(chunk.length);
+      if (!outputCapped) stderr += chunk.toString();
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -398,6 +483,14 @@ function runProcessCompile({
     child.on('close', (code) => {
       clearTimeout(timer);
       clearInterval(interval);
+      if (outputCapped) {
+        reject(
+          new Error(
+            `Compilation output exceeded ${outputByteCap} bytes and was terminated`
+          )
+        );
+        return;
+      }
       if (timedOut) {
         reject(new Error(`Compilation timed out after ${timeoutMs}ms`));
         return;
@@ -426,6 +519,7 @@ export async function runSandboxedCargoBuild({
   timeoutMs = 30000,
   memoryMb = SANDBOX_MEMORY_MB,
   cpuCores = SANDBOX_CPU_CORES,
+  outputByteCap = SANDBOX_OUTPUT_BYTE_CAP,
   mode,
   useLimitWrapper = process.platform !== 'win32' &&
     process.env.DISABLE_SANDBOX_LIMITS !== 'true',
@@ -440,6 +534,7 @@ export async function runSandboxedCargoBuild({
       timeoutMs,
       memoryMb,
       cpuCores,
+      outputByteCap,
     });
   }
 
@@ -449,6 +544,7 @@ export async function runSandboxedCargoBuild({
     timeoutMs,
     memoryMb,
     cpuCores,
+    outputByteCap,
     useLimitWrapper,
   });
 }
@@ -464,5 +560,7 @@ export function getSandboxDefaults() {
     timeoutMs: Number.parseInt(process.env.COMPILE_TIMEOUT_MS || '30000', 10),
     tempRoot: process.env.TMP_BUILD_DIR || os.tmpdir(),
     tempPrefix: process.env.COMPILE_TEMP_DIR_PREFIX || '.tmp_compile_',
+    outputByteCap: SANDBOX_OUTPUT_BYTE_CAP,
+    admissionComplexityThreshold: ADMISSION_COMPLEXITY_THRESHOLD,
   };
 }

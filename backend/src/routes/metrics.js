@@ -4,6 +4,13 @@ import { oracleLockRegistry } from '../services/oracle/lockMetrics.js';
 import { tieredCacheMetrics } from '../services/multiLevelCache.js';
 import { kafkaConsumerRegistry } from '../metrics/kafkaConsumerMetrics.js';
 import { metricsAuthMiddleware } from '../telemetry/middleware.js';
+import {
+  feeCalibrationRegistry,
+  recordFeeCalibrationDrift,
+} from '../services/oracle/feeCalibrationMetrics.js';
+import feeEstimator from '../services/oracle/feeEstimatorCore.js';
+
+feeEstimator.onCalibrationDrift(recordFeeCalibrationDrift);
 
 const router = express.Router();
 
@@ -328,6 +335,7 @@ router.get('/', metricsAuthMiddleware(), async (req, res) => {
       register,
       oracleLockRegistry,
       kafkaConsumerRegistry,
+      feeCalibrationRegistry,
     ]).metrics();
     res.end(merged);
   } catch (ex) {

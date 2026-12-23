@@ -14,6 +14,53 @@ export const STROOPS_PER_XLM = 10_000_000;
 
 export const SUPPORTED_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'local'];
 
+// --- Resource-fee calibration against real RPC simulation outcomes (#2354) ---
+//
+// `computeResourceFee` prices resource usage from the static per-unit rates in
+// DEFAULT_FEE_CONFIG. Those rates drift from what `simulateTransaction` (via
+// `minResourceFee`) actually charges as network conditions and ledger state
+// change. Callers that have both a predicted usage (what they asked this
+// estimator to price) and the actual usage RPC simulation reported can record
+// that pair; the estimator keeps a rolling per-dimension actual/predicted
+// ratio per transaction class and can fold a conservative (p95) calibration
+// factor back into fee pricing so the bias runs toward "not underpriced"
+// rather than toward the mean.
+export const CALIBRATION_DIMENSIONS = [
+  'cpuInstructions',
+  'memoryBytes',
+  'readEntries',
+  'writeEntries',
+  'readBytes',
+  'writeBytes',
+  'transactionSizeBytes',
+  'eventsSizeBytes',
+  'returnValueSizeBytes',
+];
+
+// Each calibration dimension scales the fee-config rate(s) it actually drives.
+// transactionSizeBytes drives two independent rates (historical archiving and
+// the transaction-size fee itself), so both are scaled together.
+export const CALIBRATION_DIMENSION_TO_FEE_CONFIG_KEYS = {
+  cpuInstructions: ['feePerInstructionIncrement'],
+  memoryBytes: ['feePerMemory1kb'],
+  readEntries: ['feePerDiskReadEntry'],
+  writeEntries: ['feePerWriteEntry'],
+  readBytes: ['feePerDiskRead1kb'],
+  writeBytes: ['feePerWrite1kb'],
+  transactionSizeBytes: ['feePerHistorical1kb', 'feePerTransactionSize1kb'],
+  eventsSizeBytes: ['feePerContractEvent1kb'],
+  returnValueSizeBytes: ['feePerContractEvent1kb'],
+};
+
+export const CALIBRATION_WINDOW_SIZE = 200;
+export const CALIBRATION_PERCENTILE = 95;
+// Below this many samples, a p95 ratio is too noisy to trust; use factor 1.0.
+export const CALIBRATION_MIN_SAMPLES = 5;
+// A single-sample ratio (or the current p95) this far from 1.0 is reported as
+// drift via the alert hook/metric, independent of whether enough samples
+// exist yet to calibrate on.
+export const CALIBRATION_DRIFT_ALERT_RATIO = 1.5;
+
 export const DEFAULT_HORIZON_URLS = Object.freeze({
   testnet: 'https://horizon-testnet.stellar.org',
   mainnet: 'https://horizon.stellar.org',
@@ -279,6 +326,23 @@ export function computeResourceFee(usage = {}, feeConfig = DEFAULT_FEE_CONFIG) {
   };
 }
 
+/**
+ * Builds a feeConfig where each per-unit rate is scaled by the calibration
+ * factor for the dimension that drives it, so computeResourceFee prices
+ * calibrated resource usage without duplicating its own math.
+ */
+export function applyCalibrationFactors(feeConfig, factors = {}) {
+  const calibrated = { ...feeConfig };
+  for (const dimension of CALIBRATION_DIMENSIONS) {
+    const factor = factors[dimension];
+    if (!Number.isFinite(factor) || factor <= 0) continue;
+    for (const configKey of CALIBRATION_DIMENSION_TO_FEE_CONFIG_KEYS[dimension]) {
+      calibrated[configKey] = (calibrated[configKey] ?? 0) * factor;
+    }
+  }
+  return calibrated;
+}
+
 function roundPercentiles(percentiles) {
   return {
     p10: Math.round(percentiles.p10),
@@ -368,6 +432,12 @@ export class FeeEstimator {
     this.alertListeners = new Set();
     this.lastAlerts = new Map();
     this.emittedAlertKeys = new Set();
+
+    // Calibration (#2354): in-memory mirror of the per-network/per-class
+    // factor snapshot so the hot path never blocks on Redis to price a fee.
+    this.calibrationFactorCache = new Map(); // `${network}:${txClass}` -> factors
+    this.calibrationDriftListeners = new Set();
+    this.onCalibrationDriftForMetrics = options.onCalibrationDrift;
   }
 
   async getEstimate(options = {}) {
@@ -376,17 +446,17 @@ export class FeeEstimator {
     const cached = this.memoryCache.get(network);
 
     if (cached && cached.expiresAt > now) {
-      return this.finalizeEstimate(cached.base, options, true);
+      return await this.finalizeEstimate(cached.base, options, true);
     }
 
     const redisCached = await this.readCachedBase(network);
     if (redisCached) {
       this.storeInMemory(network, redisCached);
-      return this.finalizeEstimate(redisCached, options, true);
+      return await this.finalizeEstimate(redisCached, options, true);
     }
 
     const base = await this.getOrComputeBase(network);
-    return this.finalizeEstimate(base, options, false);
+    return await this.finalizeEstimate(base, options, false);
   }
 
   getLastAlert(network = 'testnet') {
@@ -412,14 +482,216 @@ export class FeeEstimator {
     this.inflightRequests.clear();
     this.lastAlerts.clear();
     this.emittedAlertKeys.clear();
+    this.calibrationFactorCache.clear();
+  }
+
+  calibrationCacheKey(network, txClass) {
+    return `${network}:${txClass}`;
+  }
+
+  calibrationRedisKey(network, txClass, dimension) {
+    return `fee_calibration:${network}:${txClass}:${dimension}`;
+  }
+
+  calibrationFactorRedisKey(network, txClass) {
+    return `fee_calibration_factor:${network}:${txClass}`;
+  }
+
+  onCalibrationDrift(listener) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('calibration drift listener must be a function');
+    }
+    this.calibrationDriftListeners.add(listener);
+    return () => {
+      this.calibrationDriftListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Records one (predicted, actual) resource-usage pair observed for a given
+   * network and transaction class — predicted is whatever usage this
+   * estimator was asked to price; actual is what RPC's simulateTransaction
+   * reported really consuming for the same transaction. Updates a rolling,
+   * per-dimension actual/predicted ratio window and recomputes the p95
+   * calibration factor for that (network, txClass) pair.
+   *
+   * Storage is a bounded read-modify-write JSON array via the same minimal
+   * {get,set} Redis interface the rest of this class already uses (not a
+   * Redis list), so it stays correct in-memory-fallback mode too; like the
+   * base fee cache elsewhere in this class, this is deliberately
+   * non-atomic — losing an occasional concurrent sample does not
+   * materially change a rolling p95.
+   */
+  async recordSimulationOutcome({ network: rawNetwork, txClass, predicted, actual }) {
+    const network = normalizeNetwork(rawNetwork);
+    const cls = String(txClass || 'unknown');
+    const predictedUsage = normalizeResourceUsage(predicted);
+    const actualUsage = normalizeResourceUsage(actual);
+
+    const ratios = {};
+    for (const dimension of CALIBRATION_DIMENSIONS) {
+      const predictedValue = predictedUsage[dimension];
+      const actualValue = actualUsage[dimension];
+      if (predictedValue > 0) {
+        ratios[dimension] = actualValue / predictedValue;
+      } else if (actualValue > 0) {
+        // Predicted zero resource of a dimension the simulation actually
+        // consumed is itself a drift signal, not a divide-by-zero to skip.
+        ratios[dimension] = CALIBRATION_DRIFT_ALERT_RATIO + 1;
+      }
+    }
+
+    const factors = {};
+    for (const dimension of Object.keys(ratios)) {
+      const samples = await this.pushCalibrationSample(
+        network,
+        cls,
+        dimension,
+        ratios[dimension]
+      );
+      const factor =
+        samples.length >= CALIBRATION_MIN_SAMPLES
+          ? calculatePercentile(samples, CALIBRATION_PERCENTILE)
+          : 1;
+      factors[dimension] = factor;
+
+      if (Math.abs(ratios[dimension] - 1) >= CALIBRATION_DRIFT_ALERT_RATIO - 1) {
+        this.notifyCalibrationDrift({
+          network,
+          txClass: cls,
+          dimension,
+          ratio: ratios[dimension],
+          calibrationFactor: factor,
+          sampleCount: samples.length,
+        });
+      }
+    }
+
+    this.calibrationFactorCache.set(this.calibrationCacheKey(network, cls), factors);
+    if (this.redis) {
+      try {
+        await this.redis.set(
+          this.calibrationFactorRedisKey(network, cls),
+          JSON.stringify(factors),
+          CALIBRATION_WINDOW_SIZE * 60 // generous TTL; refreshed on every new sample
+        );
+      } catch {
+        // Redis is an optional acceleration layer for calibration too.
+      }
+    }
+
+    return { network, txClass: cls, ratios, factors };
+  }
+
+  async pushCalibrationSample(network, txClass, dimension, ratio) {
+    const key = this.calibrationRedisKey(network, txClass, dimension);
+    let samples = [];
+    if (this.redis) {
+      try {
+        const raw = await this.redis.get(key);
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (Array.isArray(parsed)) samples = parsed;
+      } catch {
+        samples = [];
+      }
+    }
+    samples.push(ratio);
+    if (samples.length > CALIBRATION_WINDOW_SIZE) {
+      samples = samples.slice(samples.length - CALIBRATION_WINDOW_SIZE);
+    }
+    if (this.redis) {
+      try {
+        await this.redis.set(
+          key,
+          JSON.stringify(samples),
+          CALIBRATION_WINDOW_SIZE * 60
+        );
+      } catch {
+        // Best-effort persistence; the in-memory factor cache still updates.
+      }
+    }
+    return samples;
+  }
+
+  notifyCalibrationDrift(drift) {
+    for (const listener of this.calibrationDriftListeners) {
+      try {
+        listener(drift);
+      } catch {
+        // Drift listeners must never break fee estimation.
+      }
+    }
+    if (typeof this.onCalibrationDriftForMetrics === 'function') {
+      try {
+        this.onCalibrationDriftForMetrics(drift);
+      } catch {
+        // Metrics hooks must never break fee estimation.
+      }
+    }
+    this.logger.warn?.(
+      `[FeeEstimator] Calibration drift on ${drift.network}/${drift.txClass}/${drift.dimension}: ` +
+        `ratio=${drift.ratio.toFixed(3)} factor=${drift.calibrationFactor.toFixed(3)} samples=${drift.sampleCount}`
+    );
+  }
+
+  /**
+   * Returns the current calibration factors for a (network, txClass) pair,
+   * preferring the in-memory cache (updated by recordSimulationOutcome in
+   * this process) and falling back to the persisted Redis snapshot so a
+   * freshly-started process still benefits from another process's history.
+   * Returns {} (no correction) when nothing has been recorded yet.
+   */
+  async getCalibrationFactors(rawNetwork, txClass) {
+    const network = normalizeNetwork(rawNetwork);
+    const cls = String(txClass || 'unknown');
+    const cacheKey = this.calibrationCacheKey(network, cls);
+    const cached = this.calibrationFactorCache.get(cacheKey);
+    if (cached) return cached;
+
+    if (this.redis) {
+      try {
+        const raw = await this.redis.get(this.calibrationFactorRedisKey(network, cls));
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed && typeof parsed === 'object') {
+          this.calibrationFactorCache.set(cacheKey, parsed);
+          return parsed;
+        }
+      } catch {
+        // Fall through to no-correction below.
+      }
+    }
+    return {};
+  }
+
+  /**
+   * Resource-fee estimate with calibration applied: fetches the current
+   * factors for (network, txClass) and scales the static feeConfig rates
+   * before pricing, so systematic underpricing (or overpricing) measured
+   * from real simulations is folded back in.
+   */
+  async getCalibratedResourceFee(usage, { network, txClass } = {}) {
+    const factors = network
+      ? await this.getCalibrationFactors(network, txClass)
+      : {};
+    const calibratedConfig = applyCalibrationFactors(this.feeConfig, factors);
+    return computeResourceFee(usage, calibratedConfig);
   }
 
   _clearCacheForTesting() {
     this.reset();
   }
 
-  finalizeEstimate(base, options, cached) {
-    const resourceFee = computeResourceFee(options, this.feeConfig);
+  async finalizeEstimate(base, options, cached) {
+    // Calibration only applies when a caller opts in with a txClass — the
+    // default fee-estimate path (no txClass) stays byte-for-byte what it was
+    // before #2354, since that's untrusted self-reported usage, not a real
+    // simulation outcome to calibrate against.
+    const resourceFee = options.txClass
+      ? await this.getCalibratedResourceFee(options, {
+          network: base.network,
+          txClass: options.txClass,
+        })
+      : computeResourceFee(options, this.feeConfig);
     const operationCount = toPositiveInteger(options.operationCount, 1);
     const recommendations = buildFeeRecommendations(
       base.percentiles,

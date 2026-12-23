@@ -35,6 +35,7 @@ jest.mock('../src/services/rateLimitStrategies.js', () => ({
     getName: jest.fn().mockReturnValue('SlidingWindowCounter'),
     check: jest.fn(),
   }),
+  hashTagKeyPart: jest.fn((id) => `{${id}}`),
 }));
 
 jest.mock('../src/config/index.js', () => ({

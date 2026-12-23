@@ -1,0 +1,14 @@
+{
+  "network": "testnet",
+  "txClass": "invoke_contract",
+  "samples": [
+    { "predicted": { "cpuInstructions": 1000000, "readEntries": 2 }, "actual": { "cpuInstructions": 1250000, "readEntries": 2 } },
+    { "predicted": { "cpuInstructions": 1000000, "readEntries": 2 }, "actual": { "cpuInstructions": 1310000, "readEntries": 3 } },
+    { "predicted": { "cpuInstructions": 1200000, "readEntries": 2 }, "actual": { "cpuInstructions": 1560000, "readEntries": 2 } },
+    { "predicted": { "cpuInstructions": 900000, "readEntries": 1 }, "actual": { "cpuInstructions": 1170000, "readEntries": 1 } },
+    { "predicted": { "cpuInstructions": 1100000, "readEntries": 2 }, "actual": { "cpuInstructions": 1430000, "readEntries": 2 } },
+    { "predicted": { "cpuInstructions": 1000000, "readEntries": 2 }, "actual": { "cpuInstructions": 1280000, "readEntries": 2 } },
+    { "predicted": { "cpuInstructions": 1050000, "readEntries": 2 }, "actual": { "cpuInstructions": 1365000, "readEntries": 2 } },
+    { "predicted": { "cpuInstructions": 980000, "readEntries": 1 }, "actual": { "cpuInstructions": 1274000, "readEntries": 1 } }
+  ]
+}

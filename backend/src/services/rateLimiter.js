@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import redisService from '../services/redisService.js';
-import { getStrategy } from '../services/rateLimitStrategies.js';
+import { getStrategy, hashTagKeyPart } from '../services/rateLimitStrategies.js';
+import { resolveFailurePolicy } from '../services/rateLimitFailurePolicy.js';
 import { createHttpError } from './errorHandler.js';
 
 /**
@@ -19,6 +20,7 @@ export const rateLimiter = (options = {}) => {
     windowMs = 60 * 1000,
     strategyName = 'SlidingWindowCounter',
     identifier = 'ip',
+    scope = 'global',
   } = options;
 
   const strategy = getStrategy(strategyName);
@@ -33,7 +35,9 @@ export const rateLimiter = (options = {}) => {
       id = req.ip;
     }
 
-    const key = `ratelimit:${strategy.getName()}:${id}`;
+    // Hash-tagged so this identity's keys colocate under Redis Cluster,
+    // including the two keys slidingWindowCounter's Lua script touches.
+    const key = `ratelimit:${strategy.getName()}:${hashTagKeyPart(id)}`;
 
     try {
       const start = performance.now();
@@ -65,7 +69,17 @@ export const rateLimiter = (options = {}) => {
       next();
     } catch (err) {
       console.error('Rate Limiter Middleware Error:', err);
-      next(); // Fail open to maintain availability during service failure
+      if (resolveFailurePolicy(scope) === 'closed') {
+        res.set('Retry-After', '5');
+        return next(
+          createHttpError(
+            503,
+            'Rate limiter unavailable; failing closed for this scope',
+            { scope }
+          )
+        );
+      }
+      next(); // Low-risk scopes fail open to maintain availability.
     }
   };
 };
