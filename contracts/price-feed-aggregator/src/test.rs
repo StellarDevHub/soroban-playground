@@ -479,3 +479,64 @@ fn correct_reporter_address_without_authorization_cannot_submit() {
     assert!(h.client().try_update_price(&reporter, &id, &105).is_err());
     assert_eq!(h.raw(id), Ok(100));
 }
+
+// ── [CONTRACT-214] MAD outlier rejection, staleness bounds, reputation & IQR ──
+
+#[test]
+fn byzantine_fault_injection_f_less_than_n_over_3_stays_within_tolerance() {
+    let h = Harness::new();
+    h.bounds(1, 10_000_000);
+    // 7 reporters total; 5 honest around 100_000, 2 Byzantine (f = 2 < 7/3) reporting extreme prices
+    let honest_prices = [99_800, 100_000, 100_100, 100_200, 100_300];
+    let mut honest_ids = [0u32; 5];
+    for (idx, p) in honest_prices.iter().enumerate() {
+        let (id, _) = h.source(*p);
+        honest_ids[idx] = id;
+    }
+    let (byz1, _) = h.source(500_000); // 5x manipulation
+    let (byz2, _) = h.source(10_000); // 0.1x manipulation
+
+    let stats = h.client().publish_round();
+    // Both Byzantine reporters must be rejected by MAD + outlier_bps
+    assert_eq!(stats.num_sources, 5);
+    // Published price must remain within 0.5% of true price (100_000)
+    assert!((stats.price - 100_000).abs() <= 500);
+    // IQR of honest cluster [99_800, 100_000, 100_100, 100_200, 100_300] is small and non-negative
+    assert!(stats.iqr >= 0 && stats.iqr <= 500);
+
+    // Decaying reputation: honest reporters boosted (> 10_000), Byzantine penalized (< 10_000)
+    assert!(h.client().get_reputation(&honest_ids[0]) > 10_000);
+    assert!(h.client().get_reputation(&byz1) < 10_000);
+    assert!(h.client().get_reputation(&byz2) < 10_000);
+}
+
+#[test]
+fn staleness_bounds_reject_old_print_and_halt_below_quorum() {
+    let h = Harness::new();
+    h.client().set_max_price_age(&h.admin, &60);
+    h.client().set_min_quorum(&h.admin, &3);
+    h.env.ledger().set_timestamp(2000);
+
+    let (id0, rep0) = h.register();
+    let (id1, rep1) = h.register();
+    let (id2, rep2) = h.register();
+
+    // Stale print (older than 60s heartbeat) is rejected on submission
+    let stale_res = h
+        .client()
+        .try_update_price_with_timestamp(&rep0, &id0, &100, &1900);
+    assert_eq!(stale_res.unwrap_err().unwrap(), STALE);
+
+    // Fresh prints succeed
+    h.client()
+        .update_price_with_timestamp(&rep0, &id0, &100, &1980);
+    h.client()
+        .update_price_with_timestamp(&rep1, &id1, &102, &1990);
+    h.client()
+        .update_price_with_timestamp(&rep2, &id2, &101, &1995);
+    assert_eq!(h.aggregate().unwrap().price, 101);
+
+    // Advance ledger so id0 becomes stale -> only 2 fresh reporters remain (< quorum 3) -> halt
+    h.env.ledger().set_timestamp(2045);
+    assert_eq!(h.aggregate().unwrap_err(), Error::InsufficientSources);
+}
