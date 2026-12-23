@@ -751,6 +751,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
 
     const unsubAccount = adapter.onAccountChange?.((address) => {
       if (!isMountedRef.current) return;
+      if (machineRef.current.state === "SIGNING") {
+        requireReauthentication(activeWallet as WalletType);
+        setError("The wallet account changed during signing. Reconnect and review the transaction before trying again.");
+      }
       setActiveAccount(address);
       try {
         window.localStorage.setItem("preferred_account", address);
@@ -759,6 +763,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
 
     const unsubNetwork = adapter.onNetworkChange?.((net) => {
       if (!isMountedRef.current) return;
+      if (machineRef.current.state === "SIGNING") {
+        requireReauthentication(activeWallet as WalletType);
+        setError("The wallet network changed during signing. Reconnect and review the transaction before trying again.");
+      }
       setNetwork(net);
     });
 
@@ -766,7 +774,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       unsubAccount?.();
       unsubNetwork?.();
     };
-  }, [activeWallet]);
+  }, [activeWallet, requireReauthentication]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

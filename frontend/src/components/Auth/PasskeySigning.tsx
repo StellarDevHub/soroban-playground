@@ -153,6 +153,7 @@ export default function PasskeySigning({
 
       {/* Sign button */}
       {state.status !== "success" && (
+        <div>
         <button
           onClick={handleSign}
           disabled={
@@ -175,6 +176,8 @@ export default function PasskeySigning({
             </>
           )}
         </button>
+        {state.status === "waiting" && <p role="status" className="mt-2 text-center text-xs text-slate-400">Complete the passkey prompt on this device. If it does not appear, check your synced or device-local passkey provider, then retry.</p>}
+        </div>
       )}
 
       {/* Error */}
