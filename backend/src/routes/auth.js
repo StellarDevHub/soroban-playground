@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import authService from '../services/authService.js';
 import {
@@ -12,6 +13,21 @@ router.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
+
+/**
+ * Identifies the calling device for refresh-token-family reuse detection
+ * (#2350). Clients that care about surviving a reuse false-positive across
+ * their own tabs should send a stable X-Device-Id; without one, we fall back
+ * to a fingerprint of IP + user-agent, which is weaker (it conflates all tabs
+ * on one browser with anything else behind the same IP) but still lets
+ * same-browser concurrent rotation succeed within the grace window.
+ */
+const deriveDeviceId = (req) => {
+  const explicit = req.headers['x-device-id'];
+  if (explicit) return String(explicit).slice(0, 128);
+  const fingerprint = `${req.ip || ''}:${req.headers['user-agent'] || ''}`;
+  return crypto.createHash('sha256').update(fingerprint).digest('hex');
+};
 
 export const requireAuth = async (req, res, next) => {
   try {
@@ -72,8 +88,10 @@ router.post('/login', async (req, res) => {
     }
 
     const dummyUser = { id: 'user_123', username };
-    const { accessToken, refreshToken } =
-      await authService.generateTokens(dummyUser);
+    const { accessToken, refreshToken } = await authService.generateTokens(
+      dummyUser,
+      deriveDeviceId(req)
+    );
 
     setCookies(res, accessToken, refreshToken);
 
@@ -134,7 +152,8 @@ router.post('/verify', async (req, res) => {
   try {
     const tokens = await authService.verifyStellarChallengeAndIssueTokens(
       address,
-      transactionXDR
+      transactionXDR,
+      deriveDeviceId(req)
     );
     setCookies(res, tokens.accessToken, tokens.refreshToken);
     return res.json({ success: true, accessToken: tokens.accessToken });
@@ -151,7 +170,7 @@ router.post('/refresh', async (req, res) => {
     }
 
     const { accessToken: newAccess, refreshToken: newRefresh } =
-      await authService.rotateRefreshToken(refreshToken);
+      await authService.rotateRefreshToken(refreshToken, deriveDeviceId(req));
 
     setCookies(res, newAccess, newRefresh);
 
