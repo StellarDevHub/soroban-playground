@@ -35,6 +35,11 @@ const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 // Distributed-worker concurrency (issue #1333): each queue worker process can
 // process this many jobs in parallel. Tune per environment.
 const COMPILE_WORKER_CONCURRENCY = config.compile?.workerConcurrency ?? 4;
+// Admission-scored expensive compilations (#2352) get their own, smaller
+// worker pool so a large crate graph can't occupy an interactive slot for
+// the duration of its build and starve small, fast requests behind it.
+const COMPILE_BATCH_WORKER_CONCURRENCY =
+  config.compile?.batchWorkerConcurrency ?? 1;
 const DEPLOY_WORKER_CONCURRENCY = config.deployment?.workerConcurrency ?? 4;
 const QUEUE_JOB_ATTEMPTS = config.queue?.jobAttempts ?? 3;
 const QUEUE_RETRY_BACKOFF_MS = config.queue?.retryBackoffMs ?? 5000;
@@ -158,6 +163,23 @@ export function initializeQueues() {
     },
   });
 
+  // Batch compilation queue: admission-scored "expensive" compilations are
+  // routed here instead of `compilation` so they never occupy one of the
+  // small interactive pool's worker slots for their (much longer) build.
+  queues.compilationBatch = new Queue('compilation-batch', {
+    connection: createConnection('queue-compilation-batch'),
+    defaultJobOptions: {
+      attempts: QUEUE_JOB_ATTEMPTS,
+      priority: JOB_PRIORITY.LOW,
+      backoff: {
+        type: 'exponentialWithJitter',
+        delay: QUEUE_RETRY_BACKOFF_MS,
+      },
+      removeOnComplete: 1000,
+      removeOnFail: false,
+    },
+  });
+
   // Deployment queue: priority-enabled; CRITICAL tier for urgent contract deploys.
   queues.deployment = new Queue('deployment', {
     connection: createConnection('queue-deployment'),
@@ -186,6 +208,9 @@ export function initializeQueues() {
   });
   queues.compilationDlq = new Queue(getDlqQueueName('compilation'), {
     connection: createConnection('queue-compilation-dlq'),
+  });
+  queues.compilationBatchDlq = new Queue(getDlqQueueName('compilation-batch'), {
+    connection: createConnection('queue-compilation-batch-dlq'),
   });
   queues.deploymentDlq = new Queue(getDlqQueueName('deployment'), {
     connection: createConnection('queue-deployment-dlq'),
@@ -234,6 +259,10 @@ export function initializeQueues() {
       _dirname,
       '../workers/compilationProcessor.js'
     );
+    // Same processor file as `compilation` — it only reads job.data and is
+    // queue-name agnostic; the separate Worker instance below is what gives
+    // this queue its own, smaller concurrency pool.
+    const compilationBatchWorkerPath = compilationWorkerPath;
     const deploymentWorkerPath = path.resolve(
       _dirname,
       '../workers/deploymentProcessor.js'
@@ -263,6 +292,17 @@ export function initializeQueues() {
       concurrency: COMPILE_WORKER_CONCURRENCY,
       settings: { backoffStrategies },
     });
+
+    workers.compilationBatch = new Worker(
+      'compilation-batch',
+      compilationBatchWorkerPath,
+      {
+        connection: createConnection('worker-compilation-batch'),
+        useWorkerThreads: false,
+        concurrency: COMPILE_BATCH_WORKER_CONCURRENCY,
+        settings: { backoffStrategies },
+      }
+    );
 
     workers.deployment = new Worker('deployment', deploymentWorkerPath, {
       connection: createConnection('worker-deployment'),
@@ -323,11 +363,13 @@ export function initializeQueues() {
       new BullMQAdapter(queues.email),
       new BullMQAdapter(queues.cron),
       new BullMQAdapter(queues.compilation),
+      new BullMQAdapter(queues.compilationBatch),
       new BullMQAdapter(queues.deployment),
       new BullMQAdapter(queues.indexingDlq),
       new BullMQAdapter(queues.emailDlq),
       new BullMQAdapter(queues.cronDlq),
       new BullMQAdapter(queues.compilationDlq),
+      new BullMQAdapter(queues.compilationBatchDlq),
       new BullMQAdapter(queues.deploymentDlq),
     ],
     serverAdapter,

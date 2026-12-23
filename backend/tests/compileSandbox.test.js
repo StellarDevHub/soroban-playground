@@ -13,9 +13,12 @@ import {
   assertNoBuildScriptInWorkspace,
   buildDockerArgs,
   buildProcessLimitWrapper,
+  classifyCompilationAdmission,
+  estimateCompilationComplexity,
   getSandboxDefaults,
   resolveSandboxMode,
   resetSandboxStateForTests,
+  runSandboxedCargoBuild,
   sanitizeCargoTomlForSandbox,
 } from '../src/services/compileSandbox.js';
 import {
@@ -30,6 +33,13 @@ function makeFakeChild() {
   child.pid = 999;
   child.kill = jest.fn();
   child.unref = jest.fn();
+  return child;
+}
+
+function makeFakeCompileChild() {
+  const child = makeFakeChild();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
   return child;
 }
 
@@ -218,6 +228,100 @@ describe('compileSandbox', () => {
           path.join(sandboxPaths.cargoTargetDir, '..', '..', 'etc', 'passwd')
         )
       ).toThrow(/escaped compile sandbox/i);
+    });
+  });
+
+  describe('admission scoring (#2352)', () => {
+    it('classifies small submissions as interactive', () => {
+      const score = estimateCompilationComplexity({
+        source: 'fn main() {}',
+        dependencies: {},
+      });
+      expect(classifyCompilationAdmission(score)).toBe('interactive');
+    });
+
+    it('classifies a submission with many dependencies as batch even with little source', () => {
+      const manyDeps = Object.fromEntries(
+        Array.from({ length: 10 }, (_, i) => [`crate-${i}`, '1.0.0'])
+      );
+      const score = estimateCompilationComplexity({
+        source: 'fn main() {}',
+        dependencies: manyDeps,
+      });
+      expect(classifyCompilationAdmission(score)).toBe('batch');
+    });
+
+    it('classifies a very large source submission as batch', () => {
+      const score = estimateCompilationComplexity({
+        source: 'x'.repeat(25_000),
+        dependencies: {},
+      });
+      expect(classifyCompilationAdmission(score)).toBe('batch');
+    });
+
+    it('respects an explicit threshold override', () => {
+      expect(classifyCompilationAdmission(100, 50)).toBe('batch');
+      expect(classifyCompilationAdmission(100, 500)).toBe('interactive');
+    });
+  });
+
+  describe('output byte cap (#2352)', () => {
+    it('kills the process-mode child and rejects once stdout exceeds the byte cap', async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'sandbox-output-cap-')
+      );
+
+      try {
+        const child = makeFakeCompileChild();
+        spawn.mockReturnValue(child);
+
+        const resultPromise = runSandboxedCargoBuild({
+          crateRoot: tmpDir,
+          mode: 'process',
+          useLimitWrapper: false,
+          outputByteCap: 100,
+        });
+
+        // Simulate a hostile/runaway process writing far past a 100-byte cap
+        // in one chunk (a real pipe-fill scenario arrives in many chunks,
+        // but a single large one exercises the same cap-check path).
+        child.stdout.emit('data', Buffer.alloc(1000, 'a'));
+        // A real killed process eventually emits 'close'; this fake child
+        // needs that nudged manually once the (synchronous) hard-kill fires.
+        child.emit('close', null);
+
+        await expect(resultPromise).rejects.toThrow(/exceeded 100 bytes/i);
+        expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('does not kill or reject when output stays under the byte cap', async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'sandbox-output-ok-')
+      );
+
+      try {
+        const child = makeFakeCompileChild();
+        spawn.mockReturnValue(child);
+
+        const resultPromise = runSandboxedCargoBuild({
+          crateRoot: tmpDir,
+          mode: 'process',
+          useLimitWrapper: false,
+          outputByteCap: 100,
+        });
+
+        child.stdout.emit('data', Buffer.from('compiling...\n'));
+        child.emit('close', 0);
+
+        const result = await resultPromise;
+        expect(child.kill).not.toHaveBeenCalled();
+        expect(result.logs.join('\n')).toContain('compiling...');
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

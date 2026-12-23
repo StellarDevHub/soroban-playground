@@ -3,7 +3,8 @@
 
 import { Keypair } from '@stellar/stellar-sdk';
 import redisService from '../services/redisService.js';
-import { getStrategy } from '../services/rateLimitStrategies.js';
+import { getStrategy, hashTagKeyPart } from '../services/rateLimitStrategies.js';
+import { resolveFailurePolicy } from '../services/rateLimitFailurePolicy.js';
 import { createHttpError } from './errorHandler.js';
 import { resolveClientIp } from './clientIp.js';
 import { verifyAccessToken } from './challengeAuth.js';
@@ -244,7 +245,10 @@ export const rateLimiter = (options = {}) => {
       return next();
     }
 
-    const key = `ratelimit:${scope}:${id}`;
+    // Hash-tagged so every key family for this identity (per-IP, per-user,
+    // per-route) lands on one Redis Cluster slot, and so the two keys
+    // `slidingWindowCounter` touches for the same identity never CROSSSLOT.
+    const key = `ratelimit:${scope}:${hashTagKeyPart(id)}`;
 
     try {
       const start = performance.now();
@@ -304,6 +308,21 @@ export const rateLimiter = (options = {}) => {
       next();
     } catch (err) {
       console.error('Rate Limiter Middleware Error:', err);
+      const policy = resolveFailurePolicy(scope);
+      if (policy === 'closed') {
+        // Sensitive/costly scopes (compile, deploy, invoke, oracle, admin):
+        // if we can't verify the limit, deny rather than risk unmetered
+        // abuse during exactly the Redis outage/migration window an abuser
+        // would pick.
+        res.set('Retry-After', '5');
+        return next(
+          createHttpError(
+            503,
+            'Rate limiter unavailable; failing closed for this scope',
+            { scope }
+          )
+        );
+      }
       if (!req.rateLimit) {
         res.set({
           'X-RateLimit-Limit': requestLimit,
@@ -314,7 +333,7 @@ export const rateLimiter = (options = {}) => {
           'Retry-After': '0',
         });
       }
-      next(); // Fail open to maintain availability during service failure
+      next(); // Low-risk scopes fail open to maintain availability.
     }
   };
 };

@@ -47,6 +47,10 @@
  */
 
 import logger from '../utils/logger.js';
+import {
+  registerRotationTarget,
+  rotateCredential,
+} from '../services/credentialRotationService.js';
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -167,6 +171,13 @@ export async function initPool(options = {}) {
     primary: !!_primary,
     replicas: _replicas.length,
   });
+
+  if (_primary) {
+    registerRotationTarget('database-pg-replica-pool', {
+      readinessCheck: _checkPrimaryCredential,
+      applyRotation: _applyPrimaryCredential,
+    });
+  }
 
   _startHealthChecks();
 }
@@ -392,6 +403,86 @@ export async function endAllPools() {
   logger.info('pool:all_pools_closed');
 }
 
+// ── Zero-downtime credential rotation ─────────────────────────────────────────
+
+const ROTATION_DRAIN_GRACE_MS =
+  parseInt(process.env.DB_ROTATION_DRAIN_GRACE_MS, 10) || 5 * 60 * 1000;
+
+/**
+ * Verifies a candidate primary connection string can actually connect and
+ * serve a query before anything live is swapped to it.
+ */
+async function _checkPrimaryCredential(connectionString) {
+  const probe = createPgPool(connectionString, 'rotation-check');
+  if (!probe) {
+    throw new Error(
+      'pool:rotation: "pg" package unavailable — cannot verify candidate credential'
+    );
+  }
+  try {
+    const client = await probe.connect();
+    try {
+      await client.query('SELECT 1');
+    } finally {
+      client.release();
+    }
+  } finally {
+    await probe.end().catch(() => {});
+  }
+}
+
+/**
+ * Swaps the primary pool to a new connection string after it has already
+ * passed `_checkPrimaryCredential`. The previous pool is left open and
+ * draining — not ended immediately — so queries already in flight on it
+ * finish normally; it is closed after `DB_ROTATION_DRAIN_GRACE_MS`.
+ */
+async function _applyPrimaryCredential(connectionString) {
+  const nextPool = createPgPool(connectionString, 'primary');
+  if (!nextPool) {
+    throw new Error('pool:rotation: failed to create replacement primary pool');
+  }
+
+  const previous = _primary;
+  _primary = { pool: nextPool, url: connectionString, healthy: true };
+  logger.info('pool:rotation:swapped', { label: 'primary' });
+
+  if (previous) {
+    const timer = setTimeout(() => {
+      previous.pool
+        .end()
+        .catch((err) =>
+          logger.warn('pool:rotation:drain:error', { error: err.message })
+        );
+    }, ROTATION_DRAIN_GRACE_MS);
+    if (timer.unref) timer.unref();
+  }
+}
+
+/**
+ * Registers this pool as a credential-rotation target under the "database"
+ * kind. Call once at startup (idempotent — re-registering just replaces the
+ * handlers). See credentialRotationService.js for the orchestration this
+ * plugs into: dual-credential acceptance via KMS, readiness-gated staggered
+ * rollout via the distributed lock, and an audit trail.
+ */
+export function registerDatabaseRotationTarget() {
+  registerRotationTarget('database-pg-replica-pool', {
+    readinessCheck: _checkPrimaryCredential,
+    applyRotation: _applyPrimaryCredential,
+  });
+}
+
+/**
+ * Convenience wrapper: rotates the primary database credential through
+ * credentialRotationService, registering this pool as the target first if
+ * it hasn't been already.
+ */
+export async function rotateDatabaseCredential(newConnectionString) {
+  registerDatabaseRotationTarget();
+  return rotateCredential('database-pg-replica-pool', newConnectionString);
+}
+
 export default {
   initPool,
   query,
@@ -399,4 +490,6 @@ export default {
   queryRead,
   getPoolStats,
   endAllPools,
+  registerDatabaseRotationTarget,
+  rotateDatabaseCredential,
 };

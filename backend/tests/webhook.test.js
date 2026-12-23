@@ -7,9 +7,12 @@ import {
   retryDelayMs,
   nextAttemptAt,
   buildDeliveryHeaders,
+  isWithinRotationGrace,
   MAX_ATTEMPTS,
   RETRY_DELAYS_MS,
   TIMEOUT_MS,
+  CURRENT_PAYLOAD_VERSION,
+  SECRET_ROTATION_GRACE_MS,
 } from '../src/services/webhookUtils.js';
 
 // ── generateSignature ─────────────────────────────────────────────────────────
@@ -177,6 +180,73 @@ describe('buildDeliveryHeaders', () => {
     expect(
       verifySignature(payload, secret, headers['X-Playground-Signature'])
     ).toBe(true);
+  });
+
+  // Issue #2360
+  it('defaults X-Soroban-Payload-Version to CURRENT_PAYLOAD_VERSION and omits event/previous-secret headers when not supplied', () => {
+    const headers = buildDeliveryHeaders(payload, secret, deliveryId);
+    expect(headers['X-Soroban-Payload-Version']).toBe(
+      String(CURRENT_PAYLOAD_VERSION)
+    );
+    expect(headers['X-Soroban-Event']).toBeUndefined();
+    expect(headers['X-Soroban-Signature-Previous']).toBeUndefined();
+  });
+
+  it('includes an X-Soroban-Event header when an eventId is supplied', () => {
+    const headers = buildDeliveryHeaders(payload, secret, deliveryId, undefined, {
+      eventId: 'event-xyz',
+    });
+    expect(headers['X-Soroban-Event']).toBe('event-xyz');
+    expect(headers['X-Playground-Event']).toBe('event-xyz');
+  });
+
+  it('double-signs with a previous secret when one is supplied, independently verifiable', () => {
+    const previousSecret = 'retired-secret-value';
+    const headers = buildDeliveryHeaders(payload, secret, deliveryId, undefined, {
+      previousSecret,
+    });
+    expect(headers['X-Soroban-Signature-Previous']).toMatch(
+      /^sha256=[a-f0-9]{64}$/
+    );
+    expect(
+      verifySignature(
+        payload,
+        previousSecret,
+        headers['X-Soroban-Signature-Previous']
+      )
+    ).toBe(true);
+    // The primary signature still only verifies against the current secret.
+    expect(
+      verifySignature(payload, previousSecret, headers['X-Playground-Signature'])
+    ).toBe(false);
+  });
+
+  it('respects a custom payloadVersion', () => {
+    const headers = buildDeliveryHeaders(payload, secret, deliveryId, undefined, {
+      payloadVersion: 2,
+    });
+    expect(headers['X-Soroban-Payload-Version']).toBe('2');
+  });
+});
+
+// ── Secret rotation grace window ──────────────────────────────────────────────
+
+describe('isWithinRotationGrace', () => {
+  it('returns false when no rotation has happened', () => {
+    expect(isWithinRotationGrace(null)).toBe(false);
+  });
+
+  it('returns true immediately after a rotation', () => {
+    expect(isWithinRotationGrace(new Date().toISOString())).toBe(true);
+  });
+
+  it('returns false once the grace window has elapsed', () => {
+    const past = new Date(Date.now() - SECRET_ROTATION_GRACE_MS - 1).toISOString();
+    expect(isWithinRotationGrace(past)).toBe(false);
+  });
+
+  it('returns false for an unparseable timestamp', () => {
+    expect(isWithinRotationGrace('not-a-date')).toBe(false);
   });
 });
 

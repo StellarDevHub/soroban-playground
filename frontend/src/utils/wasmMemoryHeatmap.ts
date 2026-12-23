@@ -1,96 +1,25 @@
-import type { WasmMemoryProfile } from "./wasmInspector";
-
-/** Soroban linear memory is capped at four 64 KiB WebAssembly pages. */
 export const WASM_PAGE_BYTES = 64 * 1024;
-export const SOROBAN_MEMORY_CEILING_BYTES = 4 * WASM_PAGE_BYTES;
-export const SOROBAN_MEMORY_WARNING_RATIO = 0.8;
-export const SOROBAN_MEMORY_WARNING_BYTES =
-  SOROBAN_MEMORY_CEILING_BYTES * SOROBAN_MEMORY_WARNING_RATIO;
 
-export type MemoryPressureLevel = "normal" | "warning" | "critical";
-export type MemorySegmentKey = "static" | "stack" | "heap" | "unallocated";
+export interface MemorySegment { name: string; estimatedBytes: number; pages: number; roundedBytes: number; roundingErrorBytes: number; }
+export interface MemorySnapshot { timestamp: number; pages: number; actualPages?: number; }
+export interface MemoryProjection { currentPages: number; projectedPages: number; ceilingPages: number | null; breachesCeiling: boolean; confidence: { low: number; high: number }; }
 
-export interface MemorySegment {
-  key: MemorySegmentKey;
-  label: string;
-  bytes: number;
-  /** Percentage of the 256 KiB Soroban ceiling, not of the WASM file size. */
-  percentage: number;
-  color: readonly [number, number, number];
+export function pagesForBytes(bytes: number): number { return Math.max(0, Math.ceil(Math.max(0, bytes) / WASM_PAGE_BYTES)); }
+
+/** Rounds each segment, then reports the error so the displayed total matches allocated pages. */
+export function buildMemoryHeatmap(segments: Array<{ name: string; bytes: number }>, allocatedPages?: number): MemorySegment[] {
+  const rows = segments.map(({ name, bytes }) => { const pages = pagesForBytes(bytes); return { name, estimatedBytes: bytes, pages, roundedBytes: pages * WASM_PAGE_BYTES, roundingErrorBytes: pages * WASM_PAGE_BYTES - bytes }; });
+  const target = allocatedPages ?? rows.reduce((sum, row) => sum + row.pages, 0);
+  if (rows.length && target > rows.reduce((sum, row) => sum + row.pages, 0)) rows[rows.length - 1].pages += target - rows.reduce((sum, row) => sum + row.pages, 0);
+  return rows.map((row) => ({ ...row, roundedBytes: row.pages * WASM_PAGE_BYTES, roundingErrorBytes: row.pages * WASM_PAGE_BYTES - row.estimatedBytes }));
 }
 
-const SEGMENT_META: Record<
-  MemorySegmentKey,
-  { label: string; color: readonly [number, number, number] }
-> = {
-  static: { label: "Static Data", color: [251, 113, 133] },
-  stack: { label: "Call Stack", color: [251, 191, 36] },
-  heap: { label: "Dynamic Heap", color: [52, 211, 153] },
-  unallocated: { label: "Unallocated", color: [30, 41, 59] },
-};
-
-export function formatMemoryBytes(value: number | null): string {
-  if (value === null) return "n/a";
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(2)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-export function heapBytesFor(profile: WasmMemoryProfile): number {
-  return Math.max(0, profile.heapMaxBytes ?? profile.heapMinBytes ?? 0);
-}
-
-/** Estimated peak linear memory used by a contract during simulation. */
-export function estimateLinearMemoryBytes(profile: WasmMemoryProfile): number {
-  return Math.max(
-    0,
-    profile.staticDataBytes + profile.stackEstimateBytes + heapBytesFor(profile),
-  );
-}
-
-export function getMemoryPressure(bytes: number): MemoryPressureLevel {
-  if (bytes >= SOROBAN_MEMORY_CEILING_BYTES) return "critical";
-  if (bytes >= SOROBAN_MEMORY_WARNING_BYTES) return "warning";
-  return "normal";
-}
-
-/**
- * Builds the four segments of Soroban linear memory. Bytes are clamped to the
- * ceiling so a profile that already breaches it still produces a valid map.
- */
-export function buildMemorySegments(
-  profile: WasmMemoryProfile,
-): MemorySegment[] {
-  const cappedUsage = Math.min(
-    estimateLinearMemoryBytes(profile),
-    SOROBAN_MEMORY_CEILING_BYTES,
-  );
-
-  const staticBytes = Math.min(
-    Math.max(0, profile.staticDataBytes),
-    cappedUsage,
-  );
-  const stackBytes = Math.min(
-    Math.max(0, profile.stackEstimateBytes),
-    cappedUsage - staticBytes,
-  );
-  const heapBytes = Math.min(heapBytesFor(profile), cappedUsage - staticBytes - stackBytes);
-  const unallocatedBytes = SOROBAN_MEMORY_CEILING_BYTES - cappedUsage;
-
-  const sizes: Array<[MemorySegmentKey, number]> = [
-    ["static", staticBytes],
-    ["stack", stackBytes],
-    ["heap", heapBytes],
-    ["unallocated", unallocatedBytes],
-  ];
-
-  return sizes.map(([key, bytes]) => ({
-    key,
-    label: SEGMENT_META[key].label,
-    bytes,
-    percentage: Number(
-      ((bytes / SOROBAN_MEMORY_CEILING_BYTES) * 100).toFixed(1),
-    ),
-    color: SEGMENT_META[key].color,
-  }));
+export function projectMemoryGrowth(snapshots: MemorySnapshot[], ceilingPages: number | null = null, horizon = 5): MemoryProjection {
+  const ordered = [...snapshots].sort((a, b) => a.timestamp - b.timestamp);
+  const currentPages = ordered.at(-1)?.actualPages ?? ordered.at(-1)?.pages ?? 0;
+  const deltas = ordered.slice(1).map((item, index) => (item.actualPages ?? item.pages) - (ordered[index].actualPages ?? ordered[index].pages));
+  const avgDelta = deltas.length ? deltas.reduce((sum, delta) => sum + delta, 0) / deltas.length : 0;
+  const projectedPages = Math.max(currentPages, Math.ceil(currentPages + avgDelta * horizon));
+  const spread = deltas.length > 1 ? Math.ceil(Math.max(...deltas) - Math.min(...deltas)) : 0;
+  return { currentPages, projectedPages, ceilingPages, breachesCeiling: ceilingPages != null && projectedPages > ceilingPages, confidence: { low: Math.max(0, projectedPages - spread), high: projectedPages + spread } };
 }

@@ -11,6 +11,28 @@ export const RETRY_DELAYS_MS = [60_000, 300_000, 900_000, 3_600_000];
 export const TIMEOUT_MS = 5_000;
 export const SIGNATURE_TOLERANCE_SECONDS = 300;
 
+// Current outbound webhook payload schema version. Bump this when the shape
+// of `data` in an outbound payload changes incompatibly; DLQ/manual replay
+// of an older delivery then flags itself as stale instead of silently
+// delivering a payload shaped for a version the receiver no longer expects.
+export const CURRENT_PAYLOAD_VERSION = 1;
+
+// Window after a secret rotation during which deliveries are still
+// double-signed with the retired secret, so a receiver that has not yet
+// picked up the new secret keeps validating.
+export const SECRET_ROTATION_GRACE_MS = 24 * 60 * 60 * 1000;
+
+export function isWithinRotationGrace(
+  secretRotatedAt,
+  nowMs = Date.now(),
+  graceMs = SECRET_ROTATION_GRACE_MS
+) {
+  if (!secretRotatedAt) return false;
+  const rotatedAtMs = new Date(secretRotatedAt).getTime();
+  if (!Number.isFinite(rotatedAtMs)) return false;
+  return nowMs - rotatedAtMs <= graceMs;
+}
+
 // Generate the HMAC-SHA256 signature for a webhook payload.
 // Format: "sha256=<hex-digest>" — matches GitHub's webhook signature scheme.
 export function generateSignature(payload, secret) {
@@ -81,10 +103,14 @@ export function buildDeliveryHeaders(
   payload,
   secret,
   deliveryId,
-  timestamp = Math.floor(Date.now() / 1000)
+  timestamp = Math.floor(Date.now() / 1000),
+  options = {}
 ) {
+  const { eventId = null, payloadVersion = CURRENT_PAYLOAD_VERSION, previousSecret = null } =
+    options;
+
   const signature = generateSignature(payload, secret);
-  return {
+  const headers = {
     'Content-Type': 'application/json',
     'Stellar-Signature': generateTimestampedSignature(
       payload,
@@ -95,5 +121,22 @@ export function buildDeliveryHeaders(
     'X-Playground-Signature': signature,
     'X-Soroban-Delivery': deliveryId,
     'X-Playground-Delivery': deliveryId,
+    'X-Soroban-Payload-Version': String(payloadVersion),
   };
+
+  if (eventId) {
+    headers['X-Soroban-Event'] = eventId;
+    headers['X-Playground-Event'] = eventId;
+  }
+
+  // During the rotation grace window, double-sign with the retired secret
+  // too so a receiver that has not yet picked up the new one still verifies.
+  if (previousSecret) {
+    headers['X-Soroban-Signature-Previous'] = generateSignature(
+      payload,
+      previousSecret
+    );
+  }
+
+  return headers;
 }
