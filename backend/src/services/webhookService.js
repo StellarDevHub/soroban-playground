@@ -26,8 +26,10 @@ import {
   verifyTimestampedSignature,
   buildDeliveryHeaders,
   nextAttemptAt,
+  isWithinRotationGrace,
   MAX_ATTEMPTS,
   TIMEOUT_MS,
+  CURRENT_PAYLOAD_VERSION,
 } from './webhookUtils.js';
 
 // Re-export so callers only need to import from this file
@@ -143,6 +145,7 @@ export async function createSubscription({
   events = [],
   secret,
   description = '',
+  payloadVersion = CURRENT_PAYLOAD_VERSION,
 }) {
   if (!url) throw new Error('url is required');
   if (!tenantId) throw new Error('tenantId is required');
@@ -161,19 +164,60 @@ export async function createSubscription({
 
   await db.run(
     `INSERT INTO webhook_subscriptions
-       (id, tenant_id, url, events, secret, description, active, consecutive_failures, created_at, updated_at)
+       (id, tenant_id, url, events, secret, description, active, consecutive_failures, payload_version, created_at, updated_at)
      VALUES
-       (?, ?, ?, ?, ?, ?, 1, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-    [id, tenantId, url, eventsJson, finalSecret, description]
+       (?, ?, ?, ?, ?, ?, 1, 0, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+    [id, tenantId, url, eventsJson, finalSecret, description, payloadVersion]
   );
 
   return db.get(
     `SELECT id, tenant_id, url, events, secret, description, active,
-            consecutive_failures, created_at, updated_at
+            consecutive_failures, payload_version, created_at, updated_at
      FROM webhook_subscriptions
      WHERE id = ? AND tenant_id = ?`,
     [id, tenantId]
   );
+}
+
+/**
+ * Rotate a subscription's HMAC signing secret. The retired secret is kept
+ * for SECRET_ROTATION_GRACE_MS and deliveries are double-signed with it
+ * during that window (see buildDeliveryHeaders), so a receiver that has not
+ * yet picked up the new secret does not start failing verification the
+ * instant rotation happens.
+ *
+ * @param {string} id
+ * @param {string} tenantId
+ * @returns {Promise<{id:string, secret:string, secretRotatedAt:string}>}
+ */
+export async function rotateSubscriptionSecret(id, tenantId) {
+  if (!tenantId) throw new Error('tenantId is required');
+  const db = getDatabase();
+
+  const existing = await db.get(
+    `SELECT id, secret FROM webhook_subscriptions WHERE id = ? AND tenant_id = ?`,
+    [id, tenantId]
+  );
+  if (!existing) throw new Error(`Subscription ${id} not found`);
+
+  const newSecret = crypto.randomBytes(32).toString('hex');
+  await db.run(
+    `UPDATE webhook_subscriptions
+     SET secret = ?, previous_secret = ?, secret_rotated_at = CURRENT_TIMESTAMP,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND tenant_id = ?`,
+    [newSecret, existing.secret, id, tenantId]
+  );
+
+  const updated = await db.get(
+    `SELECT id, secret, secret_rotated_at FROM webhook_subscriptions WHERE id = ? AND tenant_id = ?`,
+    [id, tenantId]
+  );
+  return {
+    id: updated.id,
+    secret: updated.secret,
+    secretRotatedAt: updated.secret_rotated_at,
+  };
 }
 
 /**
@@ -187,7 +231,7 @@ export async function listSubscriptions(tenantId) {
   const db = getDatabase();
   const rows = await db.all(
     `SELECT id, tenant_id, url, events, description, active,
-            consecutive_failures, created_at, updated_at
+            consecutive_failures, payload_version, created_at, updated_at
      FROM webhook_subscriptions
      WHERE tenant_id = ?
      ORDER BY created_at DESC`,
@@ -220,7 +264,8 @@ export async function updateSubscription(id, tenantId, updates) {
     updates.url === undefined &&
     updates.events === undefined &&
     updates.active === undefined &&
-    updates.description === undefined
+    updates.description === undefined &&
+    updates.payloadVersion === undefined
   ) {
     return false;
   }
@@ -228,12 +273,14 @@ export async function updateSubscription(id, tenantId, updates) {
   const hasEvents = updates.events !== undefined;
   const hasActive = updates.active !== undefined;
   const hasDescription = updates.description !== undefined;
+  const hasPayloadVersion = updates.payloadVersion !== undefined;
   const { changes } = await db.run(
     `UPDATE webhook_subscriptions
      SET url = CASE WHEN ? THEN ? ELSE url END,
          events = CASE WHEN ? THEN ? ELSE events END,
          active = CASE WHEN ? THEN ? ELSE active END,
          description = CASE WHEN ? THEN ? ELSE description END,
+         payload_version = CASE WHEN ? THEN ? ELSE payload_version END,
          consecutive_failures = CASE WHEN ? THEN 0 ELSE consecutive_failures END,
          updated_at = CURRENT_TIMESTAMP
      WHERE id = ? AND tenant_id = ?`,
@@ -250,6 +297,8 @@ export async function updateSubscription(id, tenantId, updates) {
       updates.active ? 1 : 0,
       hasDescription ? 1 : 0,
       updates.description ?? null,
+      hasPayloadVersion ? 1 : 0,
+      updates.payloadVersion ?? null,
       hasActive ? 1 : 0,
       id,
       tenantId,
@@ -300,9 +349,15 @@ export async function deleteSubscription(id, tenantId) {
  * @param {string} tenantId     - Owning tenant.
  * @returns {Promise<string[]>} - Array of created delivery IDs.
  */
-export async function enqueueEvent(eventType, payload, tenantId) {
+export async function enqueueEvent(eventType, payload, tenantId, eventId = null) {
   if (!tenantId) throw new Error('tenantId is required');
   const db = getDatabase();
+
+  // One event id per call to enqueueEvent — every subscription this single
+  // source event fans out to shares it, so a receiver watching several
+  // subscriptions can tell those deliveries came from the same underlying
+  // event even though each gets its own (per-subscription) delivery id.
+  const resolvedEventId = eventId || newId();
 
   // Only dispatch to active subscriptions whose circuit breaker has not tripped
   const subs = await db.all(
@@ -328,10 +383,18 @@ export async function enqueueEvent(eventType, payload, tenantId) {
     const id = newId();
     await db.run(
       `INSERT INTO webhook_deliveries
-         (id, tenant_id, subscription_id, event_type, payload, status, attempt, next_attempt_at, created_at)
+         (id, tenant_id, subscription_id, event_type, event_id, payload, payload_version, status, attempt, next_attempt_at, created_at)
        VALUES
-         (?, ?, ?, ?, ?, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      [id, tenantId, sub.id, eventType, JSON.stringify(payload)]
+         (?, ?, ?, ?, ?, ?, ?, 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+      [
+        id,
+        tenantId,
+        sub.id,
+        eventType,
+        resolvedEventId,
+        JSON.stringify(payload),
+        CURRENT_PAYLOAD_VERSION,
+      ]
     );
     deliveryIds.push(id);
   }
@@ -358,10 +421,14 @@ export async function processPendingDeliveries() {
     `SELECT d.id,
             d.subscription_id,
             d.event_type,
+            d.event_id,
             d.payload,
+            d.payload_version,
             d.attempt,
             s.url,
             s.secret,
+            s.previous_secret,
+            s.secret_rotated_at,
             s.consecutive_failures
      FROM webhook_deliveries d
      JOIN webhook_subscriptions s ON s.id = d.subscription_id
@@ -377,8 +444,15 @@ export async function processPendingDeliveries() {
     const attempt = row.attempt + 1;
     const payloadString = row.payload;
 
-    // Build HMAC-signed delivery headers
-    const headers = buildDeliveryHeaders(payloadString, row.secret, row.id);
+    // Build HMAC-signed delivery headers, double-signing with the retired
+    // secret while still inside its rotation grace window.
+    const headers = buildDeliveryHeaders(payloadString, row.secret, row.id, undefined, {
+      eventId: row.event_id,
+      payloadVersion: row.payload_version,
+      previousSecret: isWithinRotationGrace(row.secret_rotated_at)
+        ? row.previous_secret
+        : null,
+    });
 
     let result;
     try {
@@ -526,8 +600,10 @@ export async function replayDelivery(deliveryId, tenantId) {
   const db = getDatabase();
 
   const row = await db.get(
-    `SELECT d.id, d.payload, d.attempt,
-            s.url, s.secret, s.tenant_id AS sub_tenant_id
+    `SELECT d.id, d.payload, d.attempt, d.event_id, d.payload_version,
+            s.url, s.secret, s.previous_secret, s.secret_rotated_at,
+            s.payload_version AS subscriber_payload_version,
+            s.tenant_id AS sub_tenant_id
      FROM webhook_deliveries d
      JOIN webhook_subscriptions s ON s.id = d.subscription_id
      WHERE d.id = ? AND d.tenant_id = ?`,
@@ -536,10 +612,36 @@ export async function replayDelivery(deliveryId, tenantId) {
 
   if (!row) throw new Error(`Delivery ${deliveryId} not found`);
 
-  const headers = buildDeliveryHeaders(row.payload, row.secret, row.id);
+  // The payload was rendered at d.payload_version when it was first
+  // enqueued. If the subscriber has since moved to a different version we
+  // cannot silently deliver a shape it no longer expects: mark the replay
+  // as stale instead of pretending the original shape still matches.
+  const isStaleVersion =
+    row.payload_version !== row.subscriber_payload_version;
+  let payloadToSend = row.payload;
+  if (isStaleVersion) {
+    try {
+      const parsed = JSON.parse(row.payload);
+      payloadToSend = JSON.stringify({
+        ...parsed,
+        replayedAsOfVersion: row.payload_version,
+      });
+    } catch {
+      // Payload wasn't a JSON object we can annotate in-band; the
+      // X-Soroban-Payload-Version header below still flags the mismatch.
+    }
+  }
+
+  const headers = buildDeliveryHeaders(payloadToSend, row.secret, row.id, undefined, {
+    eventId: row.event_id,
+    payloadVersion: row.payload_version,
+    previousSecret: isWithinRotationGrace(row.secret_rotated_at)
+      ? row.previous_secret
+      : null,
+  });
   let result;
   try {
-    result = await postJson(row.url, row.payload, headers);
+    result = await postJson(row.url, payloadToSend, headers);
   } catch (err) {
     result = { status: null, body: err.message };
   }
@@ -582,6 +684,7 @@ export function verifyInboundSignature(rawBody, secret, signature) {
 
 export default {
   createSubscription,
+  rotateSubscriptionSecret,
   listSubscriptions,
   updateSubscription,
   deleteSubscription,

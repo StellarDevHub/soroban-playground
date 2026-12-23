@@ -7,6 +7,7 @@ import { sanitizeDependenciesInput } from '../compile_utils.js';
 import { rateLimitMiddleware } from '../../middleware/rateLimiter.js';
 import { requireApiKeyScope } from '../../middleware/apiKeyScope.js';
 import { validateRequest } from '../../middleware/validation.js';
+import { idempotency } from '../../middleware/idempotency.js';
 import {
   compileBody,
   compileBatchBody,
@@ -55,6 +56,7 @@ router.post(
     requiredScope: 'contracts:compile',
   }),
   validateRequest({ body: compileBody }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res, next) => {
     const code = req.body?.code || req.body?.source || req.body?.sourceCode;
     const { dependencies } = req.body || {};
@@ -137,6 +139,7 @@ router.post(
     requiredScope: 'contracts:compile',
   }),
   validateRequest({ body: compileBatchBody }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res, next) => {
     const { contracts } = req.body || {};
     if (!Array.isArray(contracts) || contracts.length === 0) {
@@ -196,6 +199,7 @@ router.post(
     requiredScope: 'contracts:compile',
   }),
   validateRequest({ body: compileBody }, { format: 'httpError' }),
+  idempotency({ requireTenant: false }),
   asyncHandler(async (req, res, next) => {
     const { code, source, contractName, dependencies } = req.body || {};
     const codeToCompile = source || code;
