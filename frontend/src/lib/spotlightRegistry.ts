@@ -24,6 +24,33 @@ import {
 import type { NavigationItem } from "@/lib/navigation";
 import type { KeyChord } from "@/lib/spotlightKeybindings";
 
+export interface SpotlightUsage { count: number; lastUsedAt: number; }
+export type SpotlightUsageMap = Record<string, SpotlightUsage>;
+export const SPOTLIGHT_USAGE_STORAGE_KEY = "sp:spotlight-usage";
+
+export function readSpotlightUsage(storage: Storage | null = typeof window === "undefined" ? null : window.localStorage): SpotlightUsageMap {
+  if (!storage) return {};
+  try { return JSON.parse(storage.getItem(SPOTLIGHT_USAGE_STORAGE_KEY) ?? "{}") as SpotlightUsageMap; } catch { return {}; }
+}
+
+export function recordSpotlightUsage(id: string, storage: Storage | null = typeof window === "undefined" ? null : window.localStorage, now = Date.now()): SpotlightUsageMap {
+  const usage = readSpotlightUsage(storage);
+  const previous = usage[id] ?? { count: 0, lastUsedAt: now };
+  const next = { ...usage, [id]: { count: previous.count + 1, lastUsedAt: now } };
+  try { storage?.setItem(SPOTLIGHT_USAGE_STORAGE_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+  return next;
+}
+
+export function resetSpotlightUsage(storage: Storage | null = typeof window === "undefined" ? null : window.localStorage): void {
+  try { storage?.removeItem(SPOTLIGHT_USAGE_STORAGE_KEY); } catch { /* private mode */ }
+}
+
+function frecencyScore(usage: SpotlightUsage | undefined, now: number): number {
+  if (!usage) return 0;
+  const ageDays = Math.max(0, now - usage.lastUsedAt) / 86_400_000;
+  return Math.log1p(Math.max(0, usage.count)) * Math.exp(-ageDays / 14);
+}
+
 /**
  * The groups required by the issue, painted in this order. Build and Deploy
  * come before Settings because they are the high-frequency "keyboard maestro"
@@ -181,15 +208,17 @@ export function createSpotlightSearchIndex(
 export function rankSpotlightActions(
   actions: readonly SpotlightAction[],
   query: string,
-  options: { limit?: number } = {},
+  options: { limit?: number; usage?: SpotlightUsageMap; now?: number } = {},
 ): SpotlightResult[] {
   const ranked = rankItems(actions, query.trim(), FIELDS);
-  const results = ranked.map((entry) => ({
-    action: entry.item,
-    score: Math.max(1, entry.score),
-    indices: entry.indices,
-    segments: highlightSegments(entry.item.title, entry.indices),
-  }));
+  const usage = options.usage ?? {};
+  const now = options.now ?? Date.now();
+  const results = ranked.map((entry, index) => {
+    const searchRank = index + 1;
+    const frequentRank = [...ranked].sort((a, b) => frecencyScore(usage[b.item.id], now) - frecencyScore(usage[a.item.id], now)).findIndex((item) => item.item.id === entry.item.id) + 1;
+    const fusedRank = 1 / (60 + searchRank) + (frecencyScore(usage[entry.item.id], now) > 0 ? 1 / (60 + frequentRank) : 0);
+    return { action: entry.item, score: Math.max(1, entry.score) + fusedRank, indices: entry.indices, segments: highlightSegments(entry.item.title, entry.indices) };
+  }).sort((a, b) => b.score - a.score);
   return typeof options.limit === "number"
     ? results.slice(0, options.limit)
     : results;
