@@ -6,12 +6,18 @@ mod types;
 #[cfg(test)]
 mod test;
 
-use soroban_sdk::{contract, contractimpl, token, Address, Env, Vec};
+use soroban_sdk::{contract, contractimpl, symbol_short, token, Address, Env, Vec};
 
 use crate::storage::{
-    get_admin, get_count, is_initialized, load_schedule, next_id, save_schedule, set_admin,
+    get_admin, get_count, get_time_samples, is_initialized, load_schedule, next_id,
+    record_time_sample, save_schedule, set_admin,
 };
 use crate::types::{Error, Milestone, VestingSchedule, VestingType};
+
+/// Upper bound on how many seconds the vesting clock may advance per ledger.
+/// Stellar closes a ledger roughly every 5 s; a timestamp running ahead of
+/// this rate relative to recent ledgers is treated as drift and clamped.
+pub const MAX_SECS_PER_LEDGER: u64 = 7;
 
 #[contract]
 pub struct TokenVesting;
@@ -25,7 +31,65 @@ impl TokenVesting {
         }
         admin.require_auth();
         set_admin(&env, &admin);
+        record_time_sample(&env);
         Ok(())
+    }
+
+    /// Create a linear schedule denominated in ledger sequence numbers
+    /// (#2315): vesting starts at `cliff_ledger` and completes at
+    /// `end_ledger`, independent of ledger timestamps.
+    pub fn create_ledger_schedule(
+        env: Env,
+        creator: Address,
+        beneficiary: Address,
+        token: Address,
+        total_amount: i128,
+        cliff_ledger: u32,
+        start_ledger: u32,
+        end_ledger: u32,
+    ) -> Result<u32, Error> {
+        ensure_initialized(&env)?;
+        creator.require_auth();
+        record_time_sample(&env);
+
+        if total_amount <= 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if cliff_ledger < start_ledger || end_ledger <= cliff_ledger {
+            return Err(Error::InvalidSchedule);
+        }
+
+        let client = token::Client::new(&env, &token);
+        client.transfer(&creator, &env.current_contract_address(), &total_amount);
+
+        let id = next_id(&env);
+        let schedule = VestingSchedule {
+            id,
+            beneficiary,
+            token,
+            total_amount,
+            released_amount: 0,
+            cliff_timestamp: cliff_ledger as u64,
+            start_timestamp: start_ledger as u64,
+            end_timestamp: end_ledger as u64,
+            vesting_type: VestingType::LinearLedger,
+            milestones: Vec::new(&env),
+            revoked: false,
+            created_at: env.ledger().timestamp(),
+        };
+        save_schedule(&env, &schedule);
+        Ok(id)
+    }
+
+    /// Record the current ledger's time sample. Anyone may call this to keep
+    /// the drift bound fresh; it never changes any schedule.
+    pub fn checkpoint(env: Env) {
+        record_time_sample(&env);
+    }
+
+    /// The clamped clock used for timestamp-based schedules (#2315).
+    pub fn effective_time(env: Env) -> u64 {
+        effective_time(&env)
     }
 
     /// Create a linear vesting schedule.
@@ -42,6 +106,7 @@ impl TokenVesting {
     ) -> Result<u32, Error> {
         ensure_initialized(&env)?;
         creator.require_auth();
+        record_time_sample(&env);
 
         if total_amount <= 0 {
             return Err(Error::ZeroAmount);
@@ -142,6 +207,7 @@ impl TokenVesting {
         ensure_initialized(&env)?;
         let admin = get_admin(&env)?;
         admin.require_auth();
+        record_time_sample(&env);
 
         let mut schedule = load_schedule(&env, schedule_id)?;
         if schedule.revoked {
@@ -177,15 +243,13 @@ impl TokenVesting {
             return Err(Error::ScheduleRevoked);
         }
 
-        let now = env.ledger().timestamp();
+        let now = schedule_clock(&env, &schedule);
+        record_time_sample(&env);
         if now < schedule.cliff_timestamp {
             return Err(Error::CliffNotReached);
         }
 
-        let releasable = match schedule.vesting_type {
-            VestingType::Linear => compute_linear_releasable(&schedule, now),
-            VestingType::Milestone => compute_milestone_releasable(&schedule),
-        };
+        let releasable = releasable_at(&schedule, now);
 
         if releasable == 0 {
             return Err(Error::NothingToRelease);
@@ -199,6 +263,19 @@ impl TokenVesting {
             &env.current_contract_address(),
             &schedule.beneficiary,
             &releasable,
+        );
+
+        // Per-claim accounting for off-chain reconciliation (#2315):
+        // (beneficiary, released now, total released, vested total, clock).
+        env.events().publish(
+            (symbol_short!("vest_rel"), schedule_id),
+            (
+                schedule.beneficiary.clone(),
+                releasable,
+                schedule.released_amount,
+                vested_at(&schedule, now),
+                now,
+            ),
         );
 
         Ok(releasable)
@@ -215,12 +292,10 @@ impl TokenVesting {
             return Err(Error::AlreadyRevoked);
         }
 
-        let now = env.ledger().timestamp();
+        let now = schedule_clock(&env, &schedule);
+        record_time_sample(&env);
         // Release any vested amount to beneficiary first
-        let vested = match schedule.vesting_type {
-            VestingType::Linear => compute_linear_vested(&schedule, now),
-            VestingType::Milestone => compute_milestone_vested(&schedule),
-        };
+        let vested = vested_at(&schedule, now);
         let already_released = schedule.released_amount;
         let to_beneficiary = vested.saturating_sub(already_released);
         let to_admin = schedule.total_amount.saturating_sub(vested);
@@ -241,6 +316,11 @@ impl TokenVesting {
         schedule.revoked = true;
         save_schedule(&env, &schedule);
 
+        env.events().publish(
+            (symbol_short!("vest_rev"), schedule_id),
+            (schedule.beneficiary.clone(), to_beneficiary, to_admin, vested, now),
+        );
+
         Ok(to_admin)
     }
 
@@ -256,14 +336,11 @@ impl TokenVesting {
         if schedule.revoked {
             return Ok(0);
         }
-        let now = env.ledger().timestamp();
+        let now = schedule_clock(&env, &schedule);
         if now < schedule.cliff_timestamp {
             return Ok(0);
         }
-        Ok(match schedule.vesting_type {
-            VestingType::Linear => compute_linear_releasable(&schedule, now),
-            VestingType::Milestone => compute_milestone_releasable(&schedule),
-        })
+        Ok(releasable_at(&schedule, now))
     }
 
     pub fn schedule_count(env: Env) -> u32 {
@@ -284,7 +361,65 @@ fn ensure_initialized(env: &Env) -> Result<(), Error> {
     Ok(())
 }
 
+/// Clock a schedule is measured against: the ledger sequence for
+/// ledger-denominated schedules, otherwise the drift-clamped timestamp.
+fn schedule_clock(env: &Env, s: &VestingSchedule) -> u64 {
+    match s.vesting_type {
+        VestingType::LinearLedger => env.ledger().sequence() as u64,
+        _ => effective_time(env),
+    }
+}
+
+/// Ledger timestamp clamped so it cannot run ahead of recent ledgers (#2315).
+///
+/// The anchor is the recorded sample with the median timestamp, so a single
+/// manipulated sample cannot move it. From there the clock may advance at
+/// most `MAX_SECS_PER_LEDGER` per ledger elapsed, which bounds how far a
+/// drifted timestamp can push unlocks ahead (for example across a cliff).
+fn effective_time(env: &Env) -> u64 {
+    let now = env.ledger().timestamp();
+    let sequence = env.ledger().sequence();
+    let samples = get_time_samples(env);
+    if samples.is_empty() {
+        return now;
+    }
+
+    // Median-by-timestamp of the recent samples (window is tiny: insertion sort).
+    let mut sorted: [(u64, u32); 5] = [(0, 0); 5];
+    let n = samples.len().min(5) as usize;
+    for (i, s) in samples.iter().take(n).enumerate() {
+        sorted[i] = (s.timestamp, s.sequence);
+    }
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && sorted[j - 1].0 > sorted[j].0 {
+            sorted.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let (anchor_ts, anchor_seq) = sorted[n / 2];
+
+    let ledgers = sequence.saturating_sub(anchor_seq) as u64;
+    let bound = anchor_ts.saturating_add(ledgers.saturating_mul(MAX_SECS_PER_LEDGER));
+    now.min(bound)
+}
+
+fn vested_at(s: &VestingSchedule, now: u64) -> i128 {
+    match s.vesting_type {
+        VestingType::Linear | VestingType::LinearLedger => compute_linear_vested(s, now),
+        VestingType::Milestone => compute_milestone_vested(s),
+    }
+}
+
+fn releasable_at(s: &VestingSchedule, now: u64) -> i128 {
+    match s.vesting_type {
+        VestingType::Linear | VestingType::LinearLedger => compute_linear_releasable(s, now),
+        VestingType::Milestone => compute_milestone_releasable(s),
+    }
+}
+
 /// Total linearly vested amount at `now` (ignores already released).
+/// `now` is a timestamp or a ledger sequence depending on the schedule type.
 fn compute_linear_vested(s: &VestingSchedule, now: u64) -> i128 {
     if now >= s.end_timestamp {
         return s.total_amount;

@@ -114,6 +114,7 @@ members = [
     "contracts/real-estate-oracle",
     "contracts/reentrancy-guard",
     "contracts/registry-integration",
+    "contracts/remittance-engine",
     "contracts/reit",
     "contracts/reputation",
     "contracts/reputation-system",

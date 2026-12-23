@@ -40,6 +40,7 @@
 #![no_std]
 
 pub mod auction;
+pub mod reentrancy;
 
 #[cfg(test)]
 mod test;
@@ -133,6 +134,9 @@ pub enum Error {
     NoPriceForAsset = 24,
     /// sToken mint/burn math error.
     STokenError = 25,
+    /// A state-changing call or position query was made while the pool is
+    /// mid-execution (read-only reentrancy guard, #2314).
+    Reentrant = 26,
 }
 
 // ── Storage types ─────────────────────────────────────────────────────────────
@@ -349,6 +353,7 @@ impl LendingPool {
     // ── Admin: pause / unpause ────────────────────────────────────────────────
 
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         admin.require_auth();
         require_admin(&env, &admin)?;
@@ -358,6 +363,7 @@ impl LendingPool {
     }
 
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         admin.require_auth();
         require_admin(&env, &admin)?;
@@ -374,6 +380,7 @@ impl LendingPool {
     /// - Sanity bounds: new price must not deviate > `MAX_PRICE_DEVIATION_BPS`
     ///   from the previous price (if a previous price exists).
     pub fn submit_price(env: Env, admin: Address, asset_id: u32, price: i128) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         admin.require_auth();
         require_admin(&env, &admin)?;
@@ -421,7 +428,11 @@ impl LendingPool {
     ///
     /// Rejects stale prices older than `MAX_PRICE_AGE_SECS`.
     pub fn get_price(env: Env, asset_id: u32) -> Result<i128, Error> {
-        let feed = get_price_feed(&env);
+        // Mid-execution: serve the pre-call settled price (#2314).
+        let feed = match reentrancy::settled(&env) {
+            Some(settled) => settled.prices,
+            None => get_price_feed(&env),
+        };
         let entry = feed.get(asset_id).ok_or(Error::NoPriceForAsset)?;
         let now = env.ledger().timestamp();
         if now > entry.updated_at + MAX_PRICE_AGE_SECS {
@@ -436,6 +447,7 @@ impl LendingPool {
     ///
     /// Updates the global borrow index. Anyone can call this.
     pub fn accrue_interest(env: Env) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         let new_index = accrue_interest_impl(&env)?;
         Ok(new_index)
@@ -448,6 +460,7 @@ impl LendingPool {
     ///
     /// `sTokens = amount * INDEX_SCALE / borrow_index`
     pub fn deposit(env: Env, user: Address, amount: i128) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         user.require_auth();
@@ -498,6 +511,7 @@ impl LendingPool {
     ///
     /// `underlying = s_token_amount * total_deposited / s_token_supply`
     pub fn withdraw(env: Env, user: Address, s_token_amount: i128) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         user.require_auth();
@@ -567,6 +581,7 @@ impl LendingPool {
     // ── Borrow ────────────────────────────────────────────────────────────────
 
     pub fn borrow(env: Env, user: Address, amount: i128) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         user.require_auth();
@@ -608,6 +623,7 @@ impl LendingPool {
     // ── Repay ─────────────────────────────────────────────────────────────────
 
     pub fn repay(env: Env, user: Address, amount: i128) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         user.require_auth();
@@ -666,6 +682,7 @@ impl LendingPool {
         user: Address,
         repay_amount: i128,
     ) -> Result<LiquidationResult, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         liquidator.require_auth();
@@ -787,6 +804,7 @@ impl LendingPool {
 
     /// Admin write-off: reduce the bad-debt accumulator by `amount`.
     pub fn socialize_bad_debt(env: Env, admin: Address, amount: i128) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         admin.require_auth();
         require_admin(&env, &admin)?;
@@ -805,6 +823,7 @@ impl LendingPool {
 
     /// Register/link a vault ID to an owner user address.
     pub fn create_vault(env: Env, user: Address, vault_id: u64) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         user.require_auth();
@@ -814,6 +833,7 @@ impl LendingPool {
 
     /// Kicks off a liquidation auction for an undercollateralized vault.
     pub fn kick_liquidation_auction(env: Env, vault_id: u64, bad_debt: i128) -> Result<u64, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::kick_liquidation_auction_impl(&env, vault_id, bad_debt)
@@ -832,6 +852,7 @@ impl LendingPool {
         english_duration: u64,
         dutch_duration: u64,
     ) -> Result<u64, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::kick_auction_detailed_impl(
@@ -855,6 +876,7 @@ impl LendingPool {
         auction_id: u64,
         amount: i128,
     ) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::bid_english_impl(&env, &bidder, auction_id, amount)
@@ -862,6 +884,7 @@ impl LendingPool {
 
     /// Settle the auction after the English phase expires with a winning bid.
     pub fn settle_english_auction(env: Env, auction_id: u64) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::settle_english_auction_impl(&env, auction_id)
@@ -874,6 +897,7 @@ impl LendingPool {
         auction_id: u64,
         max_price: i128,
     ) -> Result<i128, Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::buy_dutch_impl(&env, &bidder, auction_id, max_price)
@@ -883,6 +907,7 @@ impl LendingPool {
 
     /// Deposit funds into the secondary stability pool.
     pub fn deposit_stability_pool(env: Env, depositor: Address, amount: i128) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::deposit_stability_pool_impl(&env, &depositor, amount)
@@ -894,6 +919,7 @@ impl LendingPool {
         depositor: Address,
         amount: i128,
     ) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::withdraw_stability_pool_impl(&env, &depositor, amount)
@@ -905,6 +931,7 @@ impl LendingPool {
         caller: Address,
         auction_id: u64,
     ) -> Result<(), Error> {
+        let _guard = reentrancy::Guard::enter(&env)?;
         ensure_initialized(&env)?;
         not_paused(&env)?;
         auction::socialize_unbid_auction_impl(&env, &caller, auction_id)
@@ -914,8 +941,9 @@ impl LendingPool {
 
     /// Returns aggregate pool statistics.
     pub fn get_stats(env: Env) -> PoolStats {
-        let total_deposited = get_total_deposited(&env);
-        let total_borrowed = get_total_borrowed(&env);
+        let view = settled_view(&env);
+        let total_deposited = view.total_deposited;
+        let total_borrowed = view.total_borrowed;
         let utilization_bps = if total_deposited == 0 {
             0
         } else {
@@ -925,21 +953,23 @@ impl LendingPool {
         PoolStats {
             total_deposited,
             total_borrowed,
-            bad_debt: get_bad_debt(&env),
-            borrow_index: get_borrow_index(&env),
+            bad_debt: view.bad_debt,
+            borrow_index: view.borrow_index,
             utilization_bps,
             borrow_apr_bps,
-            s_token_supply: get_s_token_supply(&env),
+            s_token_supply: view.s_token_supply,
         }
     }
 
     pub fn get_user_position(env: Env, user: Address) -> UserPosition {
+        reentrancy::revert_if_locked(&env);
         get_position(&env, &user)
     }
 
     /// Returns the position's health factor scaled by 10_000.
     /// Values < 10_000 indicate undercollateralization.
     pub fn get_health_factor(env: Env, user: Address) -> i128 {
+        reentrancy::revert_if_locked(&env);
         let pos = get_position(&env, &user);
         if pos.borrowed == 0 {
             return i128::MAX;
@@ -949,8 +979,9 @@ impl LendingPool {
 
     /// Returns the current borrow APR in basis points.
     pub fn get_borrow_rate(env: Env) -> i128 {
-        let total_deposited = get_total_deposited(&env);
-        let total_borrowed = get_total_borrowed(&env);
+        let view = settled_view(&env);
+        let total_deposited = view.total_deposited;
+        let total_borrowed = view.total_borrowed;
         let utilization_bps = if total_deposited == 0 {
             0
         } else {
@@ -961,8 +992,9 @@ impl LendingPool {
 
     /// Returns current utilization in basis points.
     pub fn get_utilization(env: Env) -> i128 {
-        let total_deposited = get_total_deposited(&env);
-        let total_borrowed = get_total_borrowed(&env);
+        let view = settled_view(&env);
+        let total_deposited = view.total_deposited;
+        let total_borrowed = view.total_borrowed;
         if total_deposited == 0 {
             0
         } else {
@@ -972,13 +1004,14 @@ impl LendingPool {
 
     /// Returns the current borrow index (scaled by INDEX_SCALE = 1e18).
     pub fn get_borrow_index(env: Env) -> i128 {
-        get_borrow_index(&env)
+        settled_view(&env).borrow_index
     }
 
     /// Returns the sToken value for a given sToken amount.
     pub fn s_token_to_underlying(env: Env, s_token_amount: i128) -> i128 {
-        let total_dep = get_total_deposited(&env);
-        let s_supply = get_s_token_supply(&env);
+        let view = settled_view(&env);
+        let total_dep = view.total_deposited;
+        let s_supply = view.s_token_supply;
         if s_supply == 0 {
             return s_token_amount;
         }
@@ -986,27 +1019,66 @@ impl LendingPool {
     }
 
     pub fn get_stability_pool_balance(env: Env) -> i128 {
+        reentrancy::revert_if_locked(&env);
         auction::get_stability_pool_total(&env)
     }
 
     pub fn get_user_stability_deposit(env: Env, user: Address) -> i128 {
+        reentrancy::revert_if_locked(&env);
         auction::get_user_stability_balance(&env, &user)
     }
 
     pub fn get_auction(env: Env, auction_id: u64) -> Result<Auction, Error> {
+        reentrancy::revert_if_locked(&env);
         auction::get_auction_storage(&env, auction_id)
     }
 
     pub fn get_auction_price(env: Env, auction_id: u64) -> Result<i128, Error> {
+        reentrancy::revert_if_locked(&env);
         let auct = auction::get_auction_storage(&env, auction_id)?;
         let now = env.ledger().timestamp();
         Ok(auction::compute_auction_price(&auct, now))
     }
 
+    /// True while a state-changing entry point is executing (#2314).
+    pub fn is_locked(env: Env) -> bool {
+        reentrancy::is_locked(&env)
+    }
+
     pub fn get_auction_phase(env: Env, auction_id: u64) -> Result<AuctionPhase, Error> {
+        reentrancy::revert_if_locked(&env);
         let auct = auction::get_auction_storage(&env, auction_id)?;
         let now = env.ledger().timestamp();
         Ok(auction::compute_auction_phase(&auct, now))
+    }
+}
+
+/// Aggregate state for queries: the settled snapshot while an entry point is
+/// executing, otherwise current storage (#2314).
+struct AggregateView {
+    total_deposited: i128,
+    total_borrowed: i128,
+    bad_debt: i128,
+    borrow_index: i128,
+    s_token_supply: i128,
+}
+
+fn settled_view(env: &Env) -> AggregateView {
+    match reentrancy::settled(env) {
+        Some(s) => AggregateView {
+            total_deposited: s.total_deposited,
+            total_borrowed: s.total_borrowed,
+            bad_debt: s.bad_debt,
+            borrow_index: s.borrow_index,
+            s_token_supply: s.s_token_supply,
+        },
+        None => AggregateView {
+            total_deposited: get_total_deposited(env),
+            total_borrowed: get_total_borrowed(env),
+            bad_debt: get_bad_debt(env),
+            borrow_index: get_borrow_index(env),
+            s_token_supply: get_s_token_supply(env),
+        },
     }
 }
 
