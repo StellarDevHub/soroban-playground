@@ -44,6 +44,15 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
 
+      - name: Check route bundle budgets
+        run: npm run bundle:check --workspace=frontend
+
+      - name: Upload bundle report
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-bundle-report
+          path: frontend/bundle-report.json
+
       - name: Verify runner Chrome
         run: google-chrome --version
 

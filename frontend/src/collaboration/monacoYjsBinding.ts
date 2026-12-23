@@ -1,6 +1,8 @@
 import type * as monaco from "monaco-editor";
 import type * as Y from "yjs";
 import type { MonacoBindingLike } from "./yjsProvider";
+export { ConflictLedger, conflictDecorations, rangesOverlap } from "./conflictLedger";
+export type { ConflictDecoration, ConflictRegion, MergeDecision } from "./conflictLedger";
 
 interface TextDiff {
   start: number;

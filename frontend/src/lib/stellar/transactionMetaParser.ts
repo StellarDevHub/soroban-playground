@@ -1,7 +1,7 @@
 // Copyright (c) 2026 StellarDevTools
 // SPDX-License-Identifier: MIT
 
-import * as StellarSdk from "@stellar/stellar-sdk";
+import { xdr } from "@stellar/stellar-sdk";
 
 export type LedgerChangeType = "created" | "modified" | "deleted";
 
@@ -44,7 +44,7 @@ export function parseTransactionMeta(
   // 1. If meta is a string, attempt to parse as base64 XDR using StellarSdk
   if (typeof meta === "string") {
     try {
-      const xdrMeta = StellarSdk.xdr.TransactionMeta.fromXDR(meta, "base64");
+      const xdrMeta = xdr.TransactionMeta.fromXDR(meta, "base64");
       return parseXdrTransactionMeta(xdrMeta, txHash, timestamp);
     } catch {
       // Fallback: try parsing JSON string
@@ -68,7 +68,7 @@ export function parseTransactionMeta(
 }
 
 function parseXdrTransactionMeta(
-  xdrMeta: StellarSdk.xdr.TransactionMeta,
+  xdrMeta: xdr.TransactionMeta,
   txHash: string,
   timestamp: number
 ): TransactionLedgerDiff {
@@ -117,7 +117,7 @@ function parseXdrTransactionMeta(
 }
 
 function parseLedgerEntryChange(
-  change: StellarSdk.xdr.LedgerEntryChange
+  change: xdr.LedgerEntryChange
 ): LedgerKeyDiff | null {
   try {
     const arm = (change as any).arm?.() || change.switch?.().name;
