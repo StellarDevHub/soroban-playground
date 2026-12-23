@@ -10,14 +10,35 @@
 //! beneficiary address. Nested sub-splitters model real-world arrangements
 //! such as "20% to the Band, subdivided among 4 band members".
 //!
-//! ## Zero truncation loss
+//! ## Zero truncation loss (largest-remainder method)
 //!
-//! At every splitter node the floor division of `amount * bps / 10,000`
-//! leaves a remainder. The remainder is redistributed one unit at a time to
-//! the first children in declaration order (largest-remainder method), so the
-//! children's shares always sum *exactly* to what the node received. Because
-//! each node conserves what it receives, the sum of all leaf credits always
-//! equals the distributed amount — no matter how deep the tree is.
+//! At every splitter node each child first receives the floor of
+//! `amount * bps / 10,000`. The product is computed exactly in `i128`
+//! (`MAX_AMOUNT` keeps it from overflowing), so the only error is the
+//! fractional part, which is tracked explicitly as `amount * bps % 10,000`.
+//! The node's leftover units (always fewer than its child count) are then
+//! handed out one unit each to the children with the **largest fractional
+//! remainders**. Ties are broken in a rotating order that advances with every
+//! distribution, so equal-weight payees take turns receiving dust instead of
+//! the first-declared child always winning.
+//!
+//! Consequences, all covered by tests:
+//! * children's shares sum *exactly* to what the node received, so the sum of
+//!   all leaf credits always equals the distributed amount at any depth;
+//! * at every node each child's share is within one unit of its exact
+//!   proportional entitlement;
+//! * every distribution that assigns dust emits a `("splitter", "dust")`
+//!   event with the number of residual units placed.
+//!
+//! ## Stranded balances and the dust sweep
+//!
+//! Distributions never strand dust, but tokens sent to the contract outside
+//! `distribute` (a direct transfer, for example) are not owed to anyone. The
+//! contract tracks the total owed per token, so such a surplus is exactly
+//! `balance - total owed`. The admin may move that surplus with `sweep_dust`
+//! only after the token has been dormant (no distribution or claim) for
+//! `DUST_SWEEP_DORMANCY_SECS`, and the sweep emits an event. Owed balances are
+//! never sweepable.
 //!
 //! ## Pull-over-push payments
 //!
@@ -55,6 +76,9 @@ pub const MAX_LEAVES: u32 = 256;
 /// Largest distributable amount, chosen so `amount * BPS_DENOMINATOR`
 /// cannot overflow `i128`.
 pub const MAX_AMOUNT: i128 = i128::MAX / BPS_DENOMINATOR as i128;
+/// How long a token must see no distribution or claim before the admin may
+/// sweep its unowed surplus (one year).
+pub const DUST_SWEEP_DORMANCY_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// One weighted edge of a splitter node.
 #[contracttype]
@@ -85,6 +109,12 @@ pub enum DataKey {
     Tree,
     /// Pull-payment balance of `Address` in token `Address`.
     Owed(Address, Address),
+    /// Sum of every beneficiary's `Owed` balance in a token.
+    TotalOwed(Address),
+    /// Ledger timestamp of the last distribution or claim in a token.
+    LastActivity(Address),
+    /// Number of distributions so far; seeds the dust tie-break rotation.
+    Rotation,
 }
 
 #[contracterror]
@@ -111,6 +141,10 @@ pub enum Error {
     AmountTooLarge = 13,
     /// Circular dependency or duplicate beneficiary in hierarchy.
     CircularDependency = 14,
+    /// The token has seen activity within `DUST_SWEEP_DORMANCY_SECS`.
+    NotDormant = 15,
+    /// The contract holds no unowed surplus of the token.
+    NothingToSweep = 16,
 }
 
 #[contract]
@@ -198,16 +232,40 @@ impl RoyaltySplitter {
             &amount,
         );
 
+        let rotation: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Rotation)
+            .unwrap_or(0);
         let mut credits: Vec<(Address, i128)> = Vec::new(&env);
-        Self::apply(&env, &tree, amount, &mut credits)?;
+        let dust = Self::apply(&env, &tree, amount, rotation, &mut credits)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::Rotation, &rotation.wrapping_add(1));
 
+        let mut credited: i128 = 0;
         for (beneficiary, share) in credits.iter() {
             let key = DataKey::Owed(beneficiary.clone(), token.clone());
             let prior: i128 = env.storage().persistent().get(&key).unwrap_or(0);
             let total = prior.checked_add(share).ok_or(Error::ArithmeticOverflow)?;
             env.storage().persistent().set(&key, &total);
+            credited = credited
+                .checked_add(share)
+                .ok_or(Error::ArithmeticOverflow)?;
         }
+        // Conservation is an invariant of `apply`; fail loudly if it ever breaks.
+        if credited != amount {
+            return Err(Error::ArithmeticOverflow);
+        }
+        Self::add_total_owed(&env, &token, amount)?;
+        Self::touch(&env, &token);
 
+        if dust > 0 {
+            env.events().publish(
+                (symbol_short!("splitter"), symbol_short!("dust")),
+                (token.clone(), dust, rotation),
+            );
+        }
         env.events()
             .publish((Symbol::new(&env, "distribute"), token), (payer, amount));
 
@@ -228,6 +286,8 @@ impl RoyaltySplitter {
             return Err(Error::NothingToClaim);
         }
         env.storage().persistent().remove(&key);
+        Self::add_total_owed(&env, &token, -amount)?;
+        Self::touch(&env, &token);
 
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
@@ -249,6 +309,73 @@ impl RoyaltySplitter {
             .unwrap_or(0)
     }
 
+    /// Sum of all beneficiaries' claimable balances in `token`.
+    pub fn total_owed(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TotalOwed(token))
+            .unwrap_or(0)
+    }
+
+    /// Tokens held beyond what is owed to beneficiaries (sent outside
+    /// `distribute`). Distribution itself never leaves dust behind.
+    pub fn sweepable(env: Env, token: Address) -> i128 {
+        let balance = token::Client::new(&env, &token).balance(&env.current_contract_address());
+        let owed = Self::total_owed(env.clone(), token);
+        if balance > owed {
+            balance - owed
+        } else {
+            0
+        }
+    }
+
+    /// Governed sweep of a token's unowed surplus to `to`. Admin only, and
+    /// only once the token has been dormant (no distribution or claim) for
+    /// `DUST_SWEEP_DORMANCY_SECS`. Owed balances are never touched.
+    pub fn sweep_dust(
+        env: Env,
+        caller: Address,
+        token: Address,
+        to: Address,
+    ) -> Result<i128, Error> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NoTree)?;
+        if caller != admin {
+            return Err(Error::NotAuthorized);
+        }
+        caller.require_auth();
+
+        let last: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LastActivity(token.clone()))
+            .unwrap_or(0);
+        if env.ledger().timestamp() < last.saturating_add(DUST_SWEEP_DORMANCY_SECS) {
+            return Err(Error::NotDormant);
+        }
+        let amount = Self::sweepable(env.clone(), token.clone());
+        if amount <= 0 {
+            return Err(Error::NothingToSweep);
+        }
+        token::Client::new(&env, &token).transfer(&env.current_contract_address(), &to, &amount);
+        env.events().publish(
+            (symbol_short!("splitter"), symbol_short!("sweep")),
+            (token, to, amount),
+        );
+        Ok(amount)
+    }
+
+    /// Current dust tie-break rotation (the number of distributions so far).
+    pub fn rotation(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::Rotation)
+            .unwrap_or(0)
+    }
+
     /// The current beneficiary tree, if one has been stored.
     pub fn get_tree(env: Env) -> Option<Node> {
         env.storage().instance().get(&DataKey::Tree)
@@ -256,7 +383,8 @@ impl RoyaltySplitter {
 
     /// Compute the leaf credits for `amount` under `tree` without moving any
     /// funds. The returned credits sum to exactly `amount`. Exposed so the
-    /// zero-truncation property is verifiable off chain.
+    /// zero-truncation property is verifiable off chain. Uses the current
+    /// rotation, so it matches what the next `distribute` would credit.
     pub fn preview_split(
         env: Env,
         tree: Node,
@@ -269,69 +397,106 @@ impl RoyaltySplitter {
             return Err(Error::AmountTooLarge);
         }
         Self::validate_tree(&env, &tree)?;
+        let rotation: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Rotation)
+            .unwrap_or(0);
         let mut credits: Vec<(Address, i128)> = Vec::new(&env);
-        Self::apply(&env, &tree, amount, &mut credits)?;
+        Self::apply(&env, &tree, amount, rotation, &mut credits)?;
         Ok(credits)
     }
 
     // ── Internals ───────────────────────────────────────────────────────────
 
-    /// Depth-first walk that credits leaves. Every splitter node redistributes
-    /// its floor-division remainder, so each node passes exactly its full
-    /// receipt down the tree.
+    /// Depth-first walk that credits leaves. Every splitter node hands its
+    /// floor-division leftover to the children with the largest fractional
+    /// remainders (ties rotate with `rotation`), so each node passes exactly
+    /// its full receipt down the tree. Returns the total dust units placed.
     fn apply(
         env: &Env,
         node: &Node,
         amount: i128,
+        rotation: u32,
         credits: &mut Vec<(Address, i128)>,
-    ) -> Result<(), Error> {
+    ) -> Result<i128, Error> {
         match node {
             Node::Beneficiary(address) => {
                 Self::accumulate(credits, address.clone(), amount);
-                Ok(())
+                Ok(0)
             }
             Node::Splitter(children) => {
                 let n = children.len();
+                let denominator = BPS_DENOMINATOR as i128;
                 let mut shares: Vec<i128> = Vec::new(env);
+                // Fractional part of each child's exact share, in 1/10,000 units.
+                let mut remainders: Vec<i128> = Vec::new(env);
                 let mut allocated: i128 = 0;
                 for child in children.iter() {
-                    let share = amount
+                    let product = amount
                         .checked_mul(child.share_bps as i128)
-                        .ok_or(Error::ArithmeticOverflow)?
-                        / BPS_DENOMINATOR as i128;
+                        .ok_or(Error::ArithmeticOverflow)?;
+                    let share = product / denominator;
                     shares.push_back(share);
+                    remainders.push_back(product % denominator);
                     allocated = allocated
                         .checked_add(share)
                         .ok_or(Error::ArithmeticOverflow)?;
                 }
 
-                // Largest-remainder correction: give the floor dust to the
-                // first children, one unit each, so the node conserves value.
-                let mut leftover = amount
+                // Leftover = sum of fractional parts, so 0 <= leftover < n.
+                let leftover = amount
                     .checked_sub(allocated)
                     .ok_or(Error::ArithmeticOverflow)?;
-                for i in 0..n {
-                    if leftover <= 0 {
-                        break;
+                let start = if n == 0 { 0 } else { rotation % n };
+                let mut placed: i128 = 0;
+                while placed < leftover {
+                    // Pick the unbumped child with the largest remainder; scan
+                    // from the rotating start so ties take turns.
+                    let mut best: Option<u32> = None;
+                    let mut best_rem: i128 = 0;
+                    for k in 0..n {
+                        let i = (start + k) % n;
+                        let rem = remainders.get(i).unwrap();
+                        if rem > 0 && (best.is_none() || rem > best_rem) {
+                            best = Some(i);
+                            best_rem = rem;
+                        }
                     }
-                    let bumped = shares
-                        .get(i)
-                        .unwrap()
-                        .checked_add(1)
-                        .ok_or(Error::ArithmeticOverflow)?;
-                    shares.set(i, bumped);
-                    leftover -= 1;
+                    let i = best.ok_or(Error::ArithmeticOverflow)?;
+                    shares.set(i, shares.get(i).unwrap() + 1);
+                    // Each child receives at most one dust unit per node.
+                    remainders.set(i, 0);
+                    placed += 1;
                 }
 
+                let mut dust = leftover;
                 for (i, child) in children.iter().enumerate() {
                     let share = shares.get(i as u32).unwrap();
                     if share > 0 {
-                        Self::apply(env, &child.node, share, credits)?;
+                        dust = dust
+                            .checked_add(Self::apply(env, &child.node, share, rotation, credits)?)
+                            .ok_or(Error::ArithmeticOverflow)?;
                     }
                 }
-                Ok(())
+                Ok(dust)
             }
         }
+    }
+
+    fn add_total_owed(env: &Env, token: &Address, delta: i128) -> Result<(), Error> {
+        let key = DataKey::TotalOwed(token.clone());
+        let prior: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let next = prior.checked_add(delta).ok_or(Error::ArithmeticOverflow)?;
+        env.storage().persistent().set(&key, &next.max(0));
+        Ok(())
+    }
+
+    fn touch(env: &Env, token: &Address) {
+        env.storage().persistent().set(
+            &DataKey::LastActivity(token.clone()),
+            &env.ledger().timestamp(),
+        );
     }
 
     /// Add `amount` to `address`'s entry, preserving first-seen order so the
