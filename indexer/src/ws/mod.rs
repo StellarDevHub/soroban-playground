@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+use crate::backfill::BackfillProgress;
 use crate::db::{Database, Event, Quorum};
 use anyhow::Result;
 
@@ -46,6 +47,11 @@ pub struct AppState {
     pub connection_count: AtomicUsize,
     pub quorum_manager: Arc<crate::quorum::QuorumManager>,
     pub audit_manager: Arc<crate::audit::AuditManager>,
+    /// Progress of the most recent (or in-progress) ledger backfill run.
+    /// Stays "caught up" until something actually calls
+    /// `BackfillCoordinator::backfill_range` against it — see
+    /// `gap_recovery_worker` in main.rs.
+    pub backfill_progress: Arc<BackfillProgress>,
 }
 
 impl AppState {
@@ -61,6 +67,7 @@ impl AppState {
             connection_count: AtomicUsize::new(0),
             quorum_manager,
             audit_manager,
+            backfill_progress: BackfillProgress::new(),
         }))
     }
 }
@@ -112,10 +119,48 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-/// GET /health — simple liveness probe that also reports connection count.
+/// GET /health — liveness probe that also reports connection count and
+/// ledger backfill progress. `backfill.caught_up: false` means reads may
+/// currently be served from an index that hasn't finished catching up —
+/// see `data_freshness_header` for how read handlers surface the same
+/// signal per-response.
 pub async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let connections = state.connection_count.load(Ordering::Relaxed);
-    axum::Json(serde_json::json!({ "status": "ok", "connections": connections }))
+    axum::Json(serde_json::json!({
+        "status": "ok",
+        "connections": connections,
+        "backfill": state.backfill_progress.snapshot(),
+    }))
+}
+
+/// `X-Data-Freshness` header value for a read-API response: "live" once
+/// backfill has caught up, "catching-up" while a backfill run is still in
+/// progress (callers should not assume reads reflect the current chain
+/// tip during this window).
+pub fn data_freshness_header(state: &AppState) -> &'static str {
+    if state.backfill_progress.is_caught_up() {
+        "live"
+    } else {
+        "catching-up"
+    }
+}
+
+/// Axum middleware that stamps every response from this router with
+/// `X-Data-Freshness`, so any REST or GraphQL read served while a backfill
+/// is in progress is distinguishable from a live-caught-up read without
+/// every handler needing to know about `backfill_progress` individually.
+pub async fn data_freshness_middleware(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    if let Ok(value) = axum::http::HeaderValue::from_str(data_freshness_header(&state)) {
+        response
+            .headers_mut()
+            .insert("x-data-freshness", value);
+    }
+    response
 }
 
 // ── Quorum Handlers ──────────────────────────────────────────────────────────
