@@ -8,6 +8,7 @@ import jwtRevocationService from './jwtRevocationService.js';
 import { getDatabase } from '../database/connection.js';
 import apiKeyService from './apiKeyService.js';
 import { Keypair, Networks, StrKey, WebAuth } from '@stellar/stellar-sdk';
+import logger from '../utils/logger.js';
 
 // EUoi Note: if you need to change the network, use environment variable
 const STELLAR_NETWORK_PASSPHRASE =
@@ -50,9 +51,15 @@ const JWT_SECRET =
   process.env.JWT_SECRET || 'super_secret_jwt_key_for_dev_and_preview';
 const ACCESS_TOKEN_EXPIRATION_SEC = 15 * 60; // 15 minutes
 const REFRESH_TOKEN_EXPIRATION_SEC = 7 * 24 * 60 * 60; // 7 days
+// Window during which a rotated-away refresh token can be re-presented by the
+// same device (e.g. two tabs that both read the pre-rotation token) without
+// being treated as theft. Anything outside this window, or from a different
+// device, is a genuine reuse signal.
+const REUSE_GRACE_WINDOW_SEC = 10;
+const UNKNOWN_DEVICE_ID = 'unknown-device';
 
 class AuthService {
-  async generateTokens(user) {
+  async generateTokens(user, deviceId = UNKNOWN_DEVICE_ID) {
     const accessTokenJti = uuid4();
     const refreshTokenJti = uuid4();
     const familyId = uuid4();
@@ -88,7 +95,7 @@ class AuthService {
 
     await redisService.set(
       `refresh:${refreshTokenJti}`,
-      JSON.stringify({ sub: user.id, familyId }),
+      JSON.stringify({ sub: user.id, familyId, deviceId }),
       REFRESH_TOKEN_EXPIRATION_SEC
     );
 
@@ -132,7 +139,43 @@ class AuthService {
     await redisService.set(`bl_access:${jti}`, '1', ttl);
   }
 
-  async rotateRefreshToken(token) {
+  /**
+   * Resolve a refresh token presented after it has already been rotated away.
+   * If the same device rotated it within the grace window, the cached result
+   * of that rotation is replayed so concurrent tabs/requests on one device
+   * converge on the same new token pair instead of destroying the family.
+   * Any other presentation (different device, or outside the window, or no
+   * cached rotation at all) is treated as theft: the whole family dies.
+   */
+  async resolveReusedRefreshToken(decoded, deviceId) {
+    const graceRaw = await redisService.get(`grace_rotation:${decoded.jti}`);
+    if (graceRaw) {
+      const grace = JSON.parse(graceRaw);
+      if (grace.deviceId === deviceId) {
+        return {
+          accessToken: grace.accessToken,
+          refreshToken: grace.refreshToken,
+        };
+      }
+    }
+
+    await redisService.set(
+      `bl_family:${decoded.familyId}`,
+      '1',
+      REFRESH_TOKEN_EXPIRATION_SEC // Keep for the duration of the refresh token
+    );
+    logger.warn('security_event', {
+      type: 'refresh_token_reuse_detected',
+      familyId: decoded.familyId,
+      presentedJti: decoded.jti,
+      subjectId: decoded.sub,
+      deviceId,
+      sameDeviceAsLastRotation: Boolean(graceRaw),
+    });
+    throw new Error('Refresh token reuse detected. Family invalidated.');
+  }
+
+  async rotateRefreshToken(token, deviceId = UNKNOWN_DEVICE_ID) {
     let decoded;
     try {
       decoded = jwt.verify(token, JWT_SECRET);
@@ -144,17 +187,12 @@ class AuthService {
       throw new Error('Invalid token type');
     }
 
-    // Check if the refresh token is already used
+    // Check if the refresh token is already used. This is only a fast-path
+    // short-circuit; the setNX reservation below is the authoritative check
+    // under concurrency, since two requests can both pass this read.
     const isUsed = await redisService.get(`used_refresh:${decoded.jti}`);
     if (isUsed) {
-      // Anomaly detected: Refresh token reuse!
-      // Invalidate the entire token family
-      await redisService.set(
-        `bl_family:${decoded.familyId}`,
-        '1',
-        REFRESH_TOKEN_EXPIRATION_SEC // Keep for the duration of the refresh token
-      );
-      throw new Error('Refresh token reuse detected. Family invalidated.');
+      return this.resolveReusedRefreshToken(decoded, deviceId);
     }
 
     // Check if the family is blacklisted
@@ -188,12 +226,11 @@ class AuthService {
         ttl
       );
       if (!reserved) {
-        await redisService.set(
-          `bl_family:${decoded.familyId}`,
-          '1',
-          REFRESH_TOKEN_EXPIRATION_SEC
-        );
-        throw new Error('Refresh token reuse detected. Family invalidated.');
+        // Lost the race to another concurrent rotation of this same token.
+        // That other request may already have published a grace-window
+        // result for this device; resolve through the same reuse path
+        // rather than always treating the loser as theft.
+        return this.resolveReusedRefreshToken(decoded, deviceId);
       }
     }
 
@@ -229,14 +266,25 @@ class AuthService {
     await redisService.del(`refresh:${decoded.jti}`);
     await redisService.set(
       `refresh:${newRefreshTokenJti}`,
-      JSON.stringify({ sub: decoded.sub, familyId: decoded.familyId }),
+      JSON.stringify({ sub: decoded.sub, familyId: decoded.familyId, deviceId }),
       REFRESH_TOKEN_EXPIRATION_SEC
     );
 
-    return {
+    const rotationResult = {
       accessToken: newAccessToken,
       refreshToken: newRefreshToken,
     };
+
+    // Publish this rotation's outcome so a same-device request that presents
+    // the just-rotated-away token within the grace window gets the same new
+    // pair instead of being flagged as a theft replay.
+    await redisService.set(
+      `grace_rotation:${decoded.jti}`,
+      JSON.stringify({ deviceId, ...rotationResult }),
+      REUSE_GRACE_WINDOW_SEC
+    );
+
+    return rotationResult;
   }
 
   /**
@@ -306,7 +354,11 @@ class AuthService {
     };
   }
 
-  async verifyStellarChallengeAndIssueTokens(publicKey, transactionXDR) {
+  async verifyStellarChallengeAndIssueTokens(
+    publicKey,
+    transactionXDR,
+    deviceId = UNKNOWN_DEVICE_ID
+  ) {
     if (!StrKey.isValidEd25519PublicKey(publicKey)) {
       throw new Error('Invalid Stellar public key');
     }
@@ -345,11 +397,14 @@ class AuthService {
     ) {
       throw new Error('Challenge not found or already used');
     }
-    return this.generateTokens({
-      id: publicKey,
-      username: publicKey,
-      role: 'user',
-    });
+    return this.generateTokens(
+      {
+        id: publicKey,
+        username: publicKey,
+        role: 'user',
+      },
+      deviceId
+    );
   }
 
   async revokeRefreshToken(token) {

@@ -48,8 +48,20 @@ fn setup() -> Setup<'static> {
     }
 }
 
+/// Move the clock to `ts`, advancing the ledger sequence as the network
+/// would (~5 s per ledger) so the drift bound (#2315) tracks real progress.
 fn set_time(env: &Env, ts: u64) {
-    env.ledger().with_mut(|l| l.timestamp = ts);
+    env.ledger().with_mut(|l| {
+        l.timestamp = ts;
+        l.sequence_number = (ts / 5) as u32;
+    });
+}
+
+fn set_ledger(env: &Env, sequence: u32) {
+    env.ledger().with_mut(|l| {
+        l.sequence_number = sequence;
+        l.timestamp = sequence as u64 * 5;
+    });
 }
 
 // ── Initialize ────────────────────────────────────────────────────────────────
@@ -397,4 +409,137 @@ fn test_zero_amount_fails() {
         &4000u64,
     );
     assert_eq!(result, Err(Ok(Error::ZeroAmount)));
+}
+
+// ── Ledger timestamp drift (issue #2315) ─────────────────────────────────────
+
+use soroban_sdk::testutils::Events;
+use soroban_sdk::{symbol_short, IntoVal, Val};
+
+#[test]
+fn test_ledger_schedule_cliff_edge_is_exact() {
+    let s = setup();
+    let ben = Address::generate(&s.env);
+    set_ledger(&s.env, 100);
+    let id = s.client.create_ledger_schedule(&s.admin, &ben, &s.token, &1_000, &200, &100, &300);
+    assert_eq!(s.client.get_schedule(&id).vesting_type, VestingType::LinearLedger);
+
+    // One ledger before the cliff: nothing, whatever the timestamp says.
+    s.env.ledger().with_mut(|l| {
+        l.sequence_number = 199;
+        l.timestamp = 10_000_000;
+    });
+    assert_eq!(s.client.releasable_amount(&id), 0);
+    assert_eq!(s.client.try_release(&id), Err(Ok(Error::CliffNotReached)));
+
+    // Exactly at the cliff ledger: vesting starts (0 elapsed).
+    set_ledger(&s.env, 200);
+    assert_eq!(s.client.releasable_amount(&id), 0);
+
+    // Halfway in ledgers releases half.
+    set_ledger(&s.env, 250);
+    assert_eq!(s.client.release(&id), 500);
+    assert_eq!(s.token_client.balance(&ben), 500);
+
+    // At the end ledger everything is vested.
+    set_ledger(&s.env, 300);
+    assert_eq!(s.client.release(&id), 500);
+}
+
+#[test]
+fn test_ledger_schedule_invalid_params() {
+    let s = setup();
+    let ben = Address::generate(&s.env);
+    assert_eq!(
+        s.client.try_create_ledger_schedule(&s.admin, &ben, &s.token, &1_000, &50, &100, &300),
+        Err(Ok(Error::InvalidSchedule)),
+    );
+    assert_eq!(
+        s.client.try_create_ledger_schedule(&s.admin, &ben, &s.token, &1_000, &300, &100, &300),
+        Err(Ok(Error::InvalidSchedule)),
+    );
+}
+
+#[test]
+fn test_timestamp_cliff_edge_boundaries() {
+    let s = setup();
+    let ben = Address::generate(&s.env);
+    set_time(&s.env, 1_000);
+    let id = s.client.create_linear_schedule(&s.admin, &ben, &s.token, &1_000, &2_000, &1_000, &3_000);
+    set_time(&s.env, 1_995);
+    assert_eq!(s.client.try_release(&id), Err(Ok(Error::CliffNotReached)));
+    set_time(&s.env, 2_000);
+    assert_eq!(s.client.releasable_amount(&id), 0);
+    set_time(&s.env, 2_500);
+    assert_eq!(s.client.release(&id), 500); // linear from the cliff: (2500-2000)/(3000-2000)
+}
+
+#[test]
+fn test_timestamp_drift_cannot_unlock_before_cliff() {
+    let s = setup();
+    let ben = Address::generate(&s.env);
+    set_time(&s.env, 1_000); // ledger 200
+    let id = s.client.create_linear_schedule(&s.admin, &ben, &s.token, &1_000, &2_000, &1_000, &3_000);
+
+    // A single ledger later, the attested timestamp jumps far past the cliff.
+    s.env.ledger().with_mut(|l| {
+        l.sequence_number = 201;
+        l.timestamp = 5_000;
+    });
+    // The clamped clock only advanced by MAX_SECS_PER_LEDGER.
+    assert_eq!(s.client.effective_time(), 1_000 + crate::MAX_SECS_PER_LEDGER);
+    assert_eq!(s.client.releasable_amount(&id), 0);
+    assert_eq!(s.client.try_release(&id), Err(Ok(Error::CliffNotReached)));
+}
+
+#[test]
+fn test_median_anchor_ignores_one_manipulated_sample() {
+    let s = setup();
+    // Four honest samples, 5 s per ledger.
+    for seq in [10u32, 11, 12, 13] {
+        set_ledger(&s.env, seq);
+        s.client.checkpoint();
+    }
+    // One manipulated sample far in the future.
+    s.env.ledger().with_mut(|l| {
+        l.sequence_number = 14;
+        l.timestamp = 1_000_000;
+    });
+    s.client.checkpoint();
+    // The next ledger: the median anchor is an honest sample, so the clock
+    // stays near real time instead of jumping to the manipulated value.
+    s.env.ledger().with_mut(|l| {
+        l.sequence_number = 15;
+        l.timestamp = 1_000_005;
+    });
+    let effective = s.client.effective_time();
+    assert!(effective <= 60 + 3 * crate::MAX_SECS_PER_LEDGER, "clock ran ahead: {effective}");
+}
+
+#[test]
+fn test_normal_progress_is_not_clamped() {
+    let s = setup();
+    set_time(&s.env, 10_000);
+    s.client.checkpoint();
+    set_time(&s.env, 20_000);
+    assert_eq!(s.client.effective_time(), 20_000);
+}
+
+#[test]
+fn test_release_emits_accounting_event() {
+    let s = setup();
+    let ben = Address::generate(&s.env);
+    set_ledger(&s.env, 100);
+    let id = s.client.create_ledger_schedule(&s.admin, &ben, &s.token, &1_000, &100, &100, &200);
+    set_ledger(&s.env, 150);
+    s.client.release(&id);
+
+    let expected: soroban_sdk::Vec<Val> = (symbol_short!("vest_rel"), id).into_val(&s.env);
+    let found = s
+        .env
+        .events()
+        .all()
+        .iter()
+        .any(|(contract, topics, _)| contract == s.client.address && topics == expected);
+    assert!(found, "missing vest_rel event");
 }

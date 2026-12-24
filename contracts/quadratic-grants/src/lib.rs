@@ -7,14 +7,43 @@
 //! base of individual donors receiving the most — the quadratic funding
 //! principle.
 //!
-//! ## Quadratic matching math
+//! ## Quadratic matching math (iterative, sybil-bounded; #2321)
 //!
-//! For a project with donor contributions `c_i`:
+//! Naive QF (`(sum sqrt(c_i))^2 - sum c_i`) pays a donor who splits one gift
+//! `C` across `n` puppet identities `(n - 1) * C` of matching, growing without
+//! bound in `n`. Matching here is computed in three steps instead:
+//!
+//! 1. **Cluster collapse.** Donors are grouped into clusters before matching,
+//!    and each cluster counts as a single donor whose contribution is the sum
+//!    of its members'. A donor is in:
+//!    - the cluster the admin assigned with `set_donor_cluster` (donation-graph
+//!      analysis done off-chain: shared funding sources, common controllers);
+//!    - otherwise, a *burst* cluster when their first donation to the project
+//!      landed in a ledger window (`burst_window_ledgers`) in which at least
+//!      `burst_threshold` new donors appeared;
+//!    - otherwise, a cluster of their own.
+//! 2. **Identity-cost weighting.** Each cluster gets a weight `w_k` in basis
+//!    points: the contribution-weighted average of its members' identity
+//!    tiers (`set_identity_tier`; 1 = basic, 2 = verified, 3 = proof of
+//!    personhood, weighting 25 %, 50 % and 100 %).
+//! 3. **Pairwise matching.** With cluster totals `C_k`:
 //!
 //! ```text
-//! MatchWeight = (sum(sqrt(c_i)))^2
-//! MatchAmount = MatchWeight - sum(c_i)      (clamped at zero)
+//! MatchAmount = (sum w_k sqrt(C_k))^2 - sum w_k^2 C_k
+//!             = sum over pairs k != l of  w_k w_l sqrt(C_k C_l)
 //! ```
+//!
+//! A lone cluster earns nothing, and every pair term is scaled by both
+//! clusters' identity weights.
+//!
+//! **Extraction bound.** Splitting inside one cluster (assigned, or a burst)
+//! adds nothing: the cluster still counts once. Splitting `C` across `n`
+//! identities that evade clustering (spread out in time, never linked) at
+//! tier weight `w` earns `w^2 (n - 1) C`, i.e. less than `w^2 C` per extra
+//! identity, compared with `C` per identity under naive QF. So a sybil
+//! farm profits only if manufacturing one identity at a tier costs less
+//! than `w^2 C`, and the operator sets tier weights so cheap tiers carry a
+//! small `w` (basic identities: at most 1/16 of `C` per identity).
 //!
 //! Square roots are evaluated in fixed point with a scale of `SCALE = 10^6`
 //! (`sqrt_fp(c) = isqrt(c * 10^12)`), and every division floors, so no
@@ -24,11 +53,11 @@
 //!
 //! ## Sybil resistance
 //!
-//! Only addresses holding the admin-issued credential (`set_verified`) can
-//! donate. Splitting a donation across puppet accounts is therefore
-//! useless: puppets cannot donate at all, and repeated donations from one
-//! verified donor aggregate into a single contribution entry — one donor,
-//! one `sqrt` term, no matter how many transactions they send.
+//! Only addresses holding an admin-issued identity tier (`set_identity_tier`,
+//! or `set_verified` for the top tier) can donate, and repeated donations from
+//! one donor aggregate into a single contribution entry. On top of that,
+//! matching is cluster-collapsed and tier-weighted as described above, so
+//! puppet identities that do get a credential still buy little or nothing.
 //!
 //! ## Escrow and milestones
 //!
@@ -69,6 +98,26 @@ pub const MAX_FLAGS: u32 = 32;
 pub const MAX_NAME_LEN: u32 = 64;
 /// Maximum milestone description length.
 pub const MAX_DESCRIPTION_LEN: u32 = 64;
+/// Basis-point denominator for identity weights.
+pub const BPS: i128 = 10_000;
+/// Highest identity tier (proof of personhood).
+pub const MAX_IDENTITY_TIER: u32 = 3;
+/// Matching weight per identity tier, in basis points (index = tier).
+/// Tier 0 means no credential (cannot donate).
+pub const TIER_WEIGHTS_BPS: [i128; 4] = [0, 2_500, 5_000, 10_000];
+/// Default burst window: new donors arriving within this many ledgers of
+/// each other (same `ledger / window` bucket) are candidates for a burst.
+pub const DEFAULT_BURST_WINDOW_LEDGERS: u32 = 12;
+/// Default number of new donors in one window that makes it a burst.
+pub const DEFAULT_BURST_THRESHOLD: u32 = 10;
+
+/// Burst-detection parameters; `window_ledgers == 0` disables it.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BurstParams {
+    pub window_ledgers: u32,
+    pub threshold: u32,
+}
 
 /// One release checkpoint of a project's escrow.
 #[contracttype]
@@ -91,6 +140,8 @@ pub struct Project {
     pub contributions: Map<Address, i128>,
     /// Deterministic donor iteration order for close and refund.
     pub donor_order: Vec<Address>,
+    /// Donor -> ledger of their first donation (burst detection, #2321).
+    pub first_ledgers: Map<Address, u32>,
     pub total_contributed: i128,
     pub match_awarded: i128,
     pub released: i128,
@@ -122,6 +173,11 @@ pub enum DataKey {
     Round(u32),
     Project(u32),
     Verified(Address),
+    /// Donor -> identity tier (0..=MAX_IDENTITY_TIER).
+    IdentityTier(Address),
+    /// Donor -> admin-assigned sybil cluster id (0 = none).
+    Cluster(Address),
+    BurstParams,
 }
 
 #[contracterror]
@@ -159,6 +215,10 @@ pub enum Error {
     InvalidName = 26,
     InvalidDescription = 27,
     InvalidMilestoneAmount = 28,
+    /// Identity tier above `MAX_IDENTITY_TIER`.
+    InvalidTier = 29,
+    /// Burst threshold must be at least 2.
+    InvalidBurstParams = 30,
 }
 
 #[contract]
@@ -184,34 +244,153 @@ impl QuadraticGrants {
 
     // ── Sybil-resistance credentials ────────────────────────────────────────
 
-    /// Issue the donation credential to `donor`. Admin only.
+    /// Issue the top-tier (proof of personhood) donation credential to
+    /// `donor`. Admin only. Same as `set_identity_tier(.., MAX_IDENTITY_TIER)`.
     pub fn set_verified(env: Env, caller: Address, donor: Address) -> Result<(), Error> {
-        Self::require_admin(&env, &caller)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Verified(donor.clone()), &true);
-        env.events()
-            .publish((symbol_short!("grants"), symbol_short!("verify")), donor);
-        Ok(())
+        Self::set_identity_tier(env, caller, donor, MAX_IDENTITY_TIER)
     }
 
-    /// Revoke the donation credential. Admin only.
+    /// Revoke the donation credential. Admin only. Past donations stay in
+    /// escrow but carry no matching weight at close.
     pub fn revoke_verified(env: Env, caller: Address, donor: Address) -> Result<(), Error> {
         Self::require_admin(&env, &caller)?;
         env.storage()
             .persistent()
             .set(&DataKey::Verified(donor.clone()), &false);
+        env.storage()
+            .persistent()
+            .set(&DataKey::IdentityTier(donor.clone()), &0u32);
         env.events()
             .publish((symbol_short!("grants"), symbol_short!("unverify")), donor);
         Ok(())
     }
 
-    /// Whether `donor` currently holds the donation credential.
-    pub fn is_verified(env: Env, donor: Address) -> bool {
+    /// Set `donor`'s identity tier: the assurance level of their
+    /// proof of personhood (1 = basic, 2 = verified, 3 = proof of personhood;
+    /// 0 revokes). The tier sets their matching weight. Admin only.
+    pub fn set_identity_tier(
+        env: Env,
+        caller: Address,
+        donor: Address,
+        tier: u32,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &caller)?;
+        if tier > MAX_IDENTITY_TIER {
+            return Err(Error::InvalidTier);
+        }
         env.storage()
             .persistent()
+            .set(&DataKey::IdentityTier(donor.clone()), &tier);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Verified(donor.clone()), &(tier > 0));
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("verify")),
+            (donor, tier),
+        );
+        Ok(())
+    }
+
+    /// `donor`'s identity tier (0 = no credential). Credentials issued before
+    /// tiers existed count as the top tier.
+    pub fn identity_tier(env: Env, donor: Address) -> u32 {
+        if let Some(tier) = env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::IdentityTier(donor.clone()))
+        {
+            return tier;
+        }
+        let legacy: bool = env
+            .storage()
+            .persistent()
             .get(&DataKey::Verified(donor))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if legacy {
+            MAX_IDENTITY_TIER
+        } else {
+            0
+        }
+    }
+
+    /// Whether `donor` currently holds a donation credential (any tier).
+    pub fn is_verified(env: Env, donor: Address) -> bool {
+        Self::identity_tier(env, donor) > 0
+    }
+
+    /// Put `donor` in sybil cluster `cluster_id` (0 removes them), e.g. after
+    /// off-chain donation-graph analysis links them to a common funding
+    /// source. Clustered donors count as one donor in matching. Admin only.
+    pub fn set_donor_cluster(
+        env: Env,
+        caller: Address,
+        donor: Address,
+        cluster_id: u32,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &caller)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Cluster(donor.clone()), &cluster_id);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("cluster")),
+            (donor, cluster_id),
+        );
+        Ok(())
+    }
+
+    /// The sybil cluster `donor` was assigned to (0 = none).
+    pub fn donor_cluster(env: Env, donor: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Cluster(donor))
+            .unwrap_or(0)
+    }
+
+    /// Configure temporal burst detection. `window_ledgers == 0` disables
+    /// it; otherwise `threshold` (at least 2) new donors to one project in
+    /// the same window are treated as one cluster. Admin only.
+    pub fn set_burst_params(
+        env: Env,
+        caller: Address,
+        window_ledgers: u32,
+        threshold: u32,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &caller)?;
+        if window_ledgers > 0 && threshold < 2 {
+            return Err(Error::InvalidBurstParams);
+        }
+        let params = BurstParams {
+            window_ledgers,
+            threshold,
+        };
+        env.storage().instance().set(&DataKey::BurstParams, &params);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("burst")),
+            (window_ledgers, threshold),
+        );
+        Ok(())
+    }
+
+    /// Current burst-detection parameters.
+    pub fn burst_params(env: Env) -> BurstParams {
+        env.storage()
+            .instance()
+            .get(&DataKey::BurstParams)
+            .unwrap_or(BurstParams {
+                window_ledgers: DEFAULT_BURST_WINDOW_LEDGERS,
+                threshold: DEFAULT_BURST_THRESHOLD,
+            })
+    }
+
+    /// The matching weight `project_id` would get if the round closed now
+    /// (before pool allocation).
+    pub fn project_match_weight(env: Env, project_id: u32) -> Result<i128, Error> {
+        let project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .ok_or(Error::ProjectNotFound)?;
+        Self::quadratic_match(&env, &project)
     }
 
     // ── Rounds ──────────────────────────────────────────────────────────────
@@ -309,6 +488,7 @@ impl QuadraticGrants {
             name,
             contributions: Map::new(&env),
             donor_order: Vec::new(&env),
+            first_ledgers: Map::new(&env),
             total_contributed: 0,
             match_awarded: 0,
             released: 0,
@@ -383,6 +563,9 @@ impl QuadraticGrants {
                 return Err(Error::TooManyDonors);
             }
             project.donor_order.push_back(donor.clone());
+            project
+                .first_ledgers
+                .set(donor.clone(), env.ledger().sequence());
         }
         project.contributions.set(donor.clone(), total);
         project.total_contributed = project
@@ -438,11 +621,7 @@ impl QuadraticGrants {
                 .persistent()
                 .get(&DataKey::Project(project_id))
                 .ok_or(Error::ProjectNotFound)?;
-            let mut contributions: Vec<i128> = Vec::new(&env);
-            for donor in project.donor_order.iter() {
-                contributions.push_back(project.contributions.get(donor).unwrap_or(0));
-            }
-            let weight = Self::quadratic_match(&env, &contributions)?;
+            let weight = Self::quadratic_match(&env, &project)?;
             weights.push_back(weight);
             total_weight = total_weight
                 .checked_add(weight)
@@ -762,38 +941,94 @@ impl QuadraticGrants {
         x
     }
 
-    /// Quadratic weight of a project: `(sum sqrt(c_i))^2` in token units.
-    /// Contributions re-aggregate per donor, so one donor contributes exactly
-    /// one `sqrt` term — puppet accounts cannot inflate a project's weight.
-    fn quadratic_match(env: &Env, contributions: &Vec<i128>) -> Result<i128, Error> {
-        if contributions.is_empty() {
+    /// Sybil-bounded quadratic match for one project (#2321):
+    /// `(sum w_k sqrt(C_k))^2 - sum w_k^2 C_k` over donor clusters `k`
+    /// (see the module docs). Every step floors, so rounding never inflates
+    /// a match, and a project backed by a single cluster earns zero.
+    fn quadratic_match(env: &Env, project: &Project) -> Result<i128, Error> {
+        if project.donor_order.is_empty() {
             return Ok(0);
         }
-        let mut sum_sq: u128 = 0;
-        let mut sum_c: u128 = 0;
-        for c in contributions.iter() {
+        let burst = Self::burst_params(env.clone());
+
+        // New donors per burst bucket.
+        let mut bucket_counts: Map<u32, u32> = Map::new(env);
+        if burst.window_ledgers > 0 {
+            for donor in project.donor_order.iter() {
+                let bucket = project.first_ledgers.get(donor).unwrap_or(0) / burst.window_ledgers;
+                let n = bucket_counts.get(bucket).unwrap_or(0);
+                bucket_counts.set(bucket, n.saturating_add(1));
+            }
+        }
+
+        // Cluster key -> (sum of contributions, sum of contribution * weight).
+        // Kinds: 0 = admin-assigned cluster, 1 = burst bucket, 2 = singleton.
+        let mut clusters: Map<(u32, u32), (i128, i128)> = Map::new(env);
+        for (i, donor) in project.donor_order.iter().enumerate() {
+            let c = project.contributions.get(donor.clone()).unwrap_or(0);
             if c <= 0 {
                 return Err(Error::ZeroAmount);
             }
             if c > MAX_CONTRIBUTION {
                 return Err(Error::ContributionTooLarge);
             }
-            let cu = c as u128;
-            sum_c = sum_c.checked_add(cu).ok_or(Error::ArithmeticError)?;
-            let scaled = cu.checked_mul(SCALE_SQ).ok_or(Error::ArithmeticError)?;
-            sum_sq = sum_sq
-                .checked_add(Self::isqrt(scaled))
+            let tier = Self::identity_tier(env.clone(), donor.clone()).min(MAX_IDENTITY_TIER);
+            let w = TIER_WEIGHTS_BPS[tier as usize];
+            let assigned = Self::donor_cluster(env.clone(), donor.clone());
+            let key = if assigned != 0 {
+                (0u32, assigned)
+            } else {
+                let bucket = if burst.window_ledgers > 0 {
+                    project.first_ledgers.get(donor.clone()).unwrap_or(0) / burst.window_ledgers
+                } else {
+                    0
+                };
+                if burst.window_ledgers > 0
+                    && bucket_counts.get(bucket).unwrap_or(0) >= burst.threshold
+                {
+                    (1u32, bucket)
+                } else {
+                    (2u32, i as u32)
+                }
+            };
+            let (sum_c, sum_cw) = clusters.get(key).unwrap_or((0, 0));
+            let cw = c.checked_mul(w).ok_or(Error::ArithmeticError)?;
+            clusters.set(
+                key,
+                (
+                    sum_c.checked_add(c).ok_or(Error::ArithmeticError)?,
+                    sum_cw.checked_add(cw).ok_or(Error::ArithmeticError)?,
+                ),
+            );
+        }
+
+        // S = sum w_k sqrt(C_k), D = sum (w_k sqrt(C_k))^2, both scaled by SCALE.
+        let mut s_fp: u128 = 0;
+        let mut d_fp2: u128 = 0;
+        for (_, (sum_c, sum_cw)) in clusters.iter() {
+            if sum_cw <= 0 {
+                continue; // revoked identities carry no weight
+            }
+            let cu = sum_c as u128;
+            let sqrt_fp = Self::isqrt(cu.checked_mul(SCALE_SQ).ok_or(Error::ArithmeticError)?);
+            // Contribution-weighted average weight of the cluster, applied as
+            // sum_cw / (sum_c * BPS).
+            let term = sqrt_fp
+                .checked_mul(sum_cw as u128)
+                .ok_or(Error::ArithmeticError)?
+                .checked_div(cu.checked_mul(BPS as u128).ok_or(Error::ArithmeticError)?)
+                .ok_or(Error::ArithmeticError)?;
+            s_fp = s_fp.checked_add(term).ok_or(Error::ArithmeticError)?;
+            d_fp2 = d_fp2
+                .checked_add(term.checked_mul(term).ok_or(Error::ArithmeticError)?)
                 .ok_or(Error::ArithmeticError)?;
         }
-        // W = (sum sqrt(c_i))^2  ≈  sum_sq^2 / SCALE_SQ  (floored, never over-matches)
-        let weight = sum_sq
-            .checked_mul(sum_sq)
+        let s_sq = s_fp.checked_mul(s_fp).ok_or(Error::ArithmeticError)?;
+        let match_weight = s_sq
+            .checked_sub(d_fp2)
             .ok_or(Error::ArithmeticError)?
             .checked_div(SCALE_SQ)
             .ok_or(Error::ArithmeticError)?;
-        // Match contribution baseline so a lone donor weights zero:
-        // match weight in excess of the raw donations.
-        let match_weight = if weight > sum_c { weight - sum_c } else { 0 };
         match_weight.try_into().map_err(|_| Error::ArithmeticError)
     }
 

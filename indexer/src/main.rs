@@ -5,7 +5,7 @@ use soroban_indexer::ws::{
     get_audit_trail, get_oracles, get_quorum, health_handler, post_audit_log, post_vote,
     verify_audit, ws_handler, AppState, BROADCAST_CAPACITY,
 };
-use soroban_indexer::{graphql, reorg};
+use soroban_indexer::{backfill, graphql, reorg};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
@@ -135,12 +135,6 @@ async fn main() -> Result<()> {
 
     let writer = Arc::new(DualWriter::new(primary.clone(), secondary, tx.clone()));
 
-    // ── Gap recovery worker ──────────────────────────────────────────────────
-    // Periodically scans for missing ledger sequences and reports gaps for
-    // asynchronous backfill.
-    tokio::spawn(gap_recovery_worker(primary.clone(), 60));
-    let reorg_handler = Arc::new(reorg::ReorgHandler::new(primary.clone()));
-
     // ── GraphQL Setup ─────────────────────────────────────────────────────────
     let schema = graphql::build_schema(primary.clone(), tx.clone()).finish();
 
@@ -153,6 +147,21 @@ async fn main() -> Result<()> {
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], ws_port));
     let app_state = AppState::new(primary.clone(), tx.clone()).await?;
+
+    // ── Gap recovery worker ──────────────────────────────────────────────────
+    // Periodically scans for missing ledger sequences. Shares its progress
+    // handle with `app_state` so `/health` and `X-Data-Freshness` reflect a
+    // detected-but-not-yet-backfilled gap honestly. It does not yet call
+    // `backfill::BackfillCoordinator::backfill_range` itself — doing so
+    // needs a real Soroban RPC ledger fetcher, which `indexer_loop` below
+    // notes does not exist in this codebase yet. The coordinator is ready
+    // to be wired in behind the same fetch closure once that lands.
+    tokio::spawn(gap_recovery_worker(
+        primary.clone(),
+        app_state.backfill_progress.clone(),
+        60,
+    ));
+    let reorg_handler = Arc::new(reorg::ReorgHandler::new(primary.clone()));
 
     let app = Router::new()
         .route("/ws/events", get(ws_handler))
@@ -170,6 +179,10 @@ async fn main() -> Result<()> {
             axum::routing::any_service(GraphQLSubscription::new(schema.clone())),
         )
         .route("/api/graphql/sdl", get(graphql_sdl))
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            soroban_indexer::ws::data_freshness_middleware,
+        ))
         .layer(axum::Extension(schema))
         .layer(CorsLayer::permissive()) // tighten to specific origins in production
         .with_state(app_state);
@@ -205,10 +218,19 @@ async fn main() -> Result<()> {
 
 /// Background worker that periodically scans for missing ledger sequences and
 /// reports gaps so ingest can backfill them asynchronously.
-pub async fn gap_recovery_worker(db: Arc<dyn Database>, interval_secs: u64) {
+pub async fn gap_recovery_worker(
+    db: Arc<dyn Database>,
+    progress: Arc<backfill::BackfillProgress>,
+    interval_secs: u64,
+) {
     loop {
         match db.find_ledger_gaps().await {
             Ok(gaps) if !gaps.is_empty() => {
+                let total: u64 = gaps
+                    .iter()
+                    .map(|&(start, end)| u64::from(end - start) + 1)
+                    .sum();
+                progress.report_known_gap_total(total);
                 for (start, end) in gaps {
                     info!(
                         "Ledger gap detected: sequences {}..={} (backfill needed)",
@@ -216,7 +238,10 @@ pub async fn gap_recovery_worker(db: Arc<dyn Database>, interval_secs: u64) {
                     );
                 }
             }
-            Ok(_) => info!("Gap recovery check: ledger chain is contiguous."),
+            Ok(_) => {
+                progress.report_known_gap_total(0);
+                info!("Gap recovery check: ledger chain is contiguous.");
+            }
             Err(e) => tracing::error!("Gap recovery check failed: {}", e),
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(interval_secs)).await;

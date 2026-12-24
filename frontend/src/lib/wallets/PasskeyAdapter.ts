@@ -430,6 +430,11 @@ export class PasskeyAdapter implements WalletAdapter {
 
   /** Storage key used to persist the credential ID in localStorage. */
   private readonly STORAGE_KEY = "soroban_passkey_credential_id";
+  static async isConditionalMediationAvailable(): Promise<boolean> {
+    const credential = typeof window !== "undefined" ? window.PublicKeyCredential : undefined;
+    if (!credential || typeof credential.isConditionalMediationAvailable !== "function") return false;
+    try { return await credential.isConditionalMediationAvailable(); } catch { return false; }
+  }
 
   constructor(options?: {
     rpId?: string;
@@ -633,7 +638,7 @@ export class PasskeyAdapter implements WalletAdapter {
         userVerification: this.userVerification,
         timeout: 60000,
       },
-    });
+    }).catch((error: unknown) => { throw mapPasskeyError(error); });
 
     if (
       !(assertion instanceof PublicKeyCredential) ||
@@ -743,7 +748,7 @@ export class PasskeyAdapter implements WalletAdapter {
         userVerification: this.userVerification,
         timeout: 60000,
       },
-    });
+    }).catch((error: unknown) => { throw mapPasskeyError(error); });
 
     if (
       !(assertion instanceof PublicKeyCredential) ||
@@ -817,6 +822,20 @@ export class PasskeyAdapter implements WalletAdapter {
       localStorage.removeItem(this.STORAGE_KEY);
     }
   }
+}
+
+function mapPasskeyError(error: unknown): Error {
+  const name = error instanceof Error ? error.name : "";
+  if (name === "NotAllowedError" || name === "AbortError") {
+    return new Error("Passkey request was dismissed or timed out. Retry and keep the passkey prompt open; check that your device passkey or synced passkey provider is available.");
+  }
+  if (name === "InvalidStateError") {
+    return new Error("This passkey is already registered or unavailable on this device. Choose another passkey or register a new one.");
+  }
+  if (name === "TimeoutError") {
+    return new Error("Passkey request timed out. Retry and confirm your device is unlocked and the passkey provider is ready.");
+  }
+  return error instanceof Error ? error : new Error("Passkey request failed. Retry the ceremony.");
 }
 
 // ---------------------------------------------------------------------------

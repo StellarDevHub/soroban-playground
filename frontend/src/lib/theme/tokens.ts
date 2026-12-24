@@ -12,7 +12,7 @@
  * AAA on code highlights fails CI instead of shipping.
  */
 
-import { WCAG_AA_NORMAL, WCAG_AAA_NORMAL } from "./contrast";
+import { WCAG_AA_LARGE, WCAG_AA_NORMAL, WCAG_AAA_NORMAL } from "./contrast";
 import type { ContrastRequirement, ThemeMode, ThemeTokens } from "./types";
 
 /** Default dark palette — matches the historically dark-only UI. */
@@ -61,6 +61,31 @@ export const LIGHT_TOKENS: ThemeTokens = {
   codeType: "34 90% 25%",
   codeOperator: "222 30% 25%",
 };
+
+/** Okabe–Ito-inspired palette for users who need colour-vision-safe cues. */
+export const CVD_SAFE_TOKENS: ThemeTokens = {
+  background: "220 25% 8%",
+  foreground: "0 0% 98%",
+  accent: "200 100% 70%",
+  accentStrong: "40 100% 70%",
+  panel: "220 20% 13%",
+  panelBorder: "0 0% 75%",
+  grid: "0 0% 55%",
+  codeBackground: "220 25% 5%",
+  codeForeground: "0 0% 98%",
+  codeKeyword: "200 100% 78%",
+  codeString: "40 100% 78%",
+  codeNumber: "300 100% 82%",
+  codeComment: "0 0% 72%",
+  codeFunction: "160 80% 72%",
+  codeType: "40 100% 82%",
+  codeOperator: "0 0% 90%",
+};
+
+export const DIFF_CONTRAST_REQUIREMENTS: ContrastRequirement[] = [
+  { name: "Diff added gutter", foreground: "codeBackground", background: "codeString", minimum: WCAG_AA_LARGE },
+  { name: "Diff removed gutter", foreground: "codeBackground", background: "codeNumber", minimum: WCAG_AA_LARGE },
+];
 
 /** Token values keyed by mode. */
 export const THEME_TOKENS: Record<ThemeMode, ThemeTokens> = {

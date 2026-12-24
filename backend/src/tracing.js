@@ -1,6 +1,9 @@
 import { createRequire } from 'module';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { ZipkinExporter } from '@opentelemetry/exporter-zipkin';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
+import { propagation } from '@opentelemetry/api';
+import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
 import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -67,6 +70,9 @@ export function initializeTracing() {
     return null;
   }
 
+  // Register W3C Trace Context propagator globally for HTTP, gRPC, and BullMQ propagation
+  propagation.setGlobalPropagator(new W3CTraceContextPropagator());
+
   const resourceAttrs = {
     [SemanticResourceAttributes?.SERVICE_NAME || 'service.name']:
       config.tracing.serviceName,
@@ -95,13 +101,29 @@ export function initializeTracing() {
 
   const exporters = [];
 
-  // Jaeger exporter
-  if (config.tracing.jaegerEndpoint) {
+  // OTLP gRPC exporter (environment-driven)
+  const otlpEndpoint =
+    config.tracing.otlpEndpoint || process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  if (otlpEndpoint) {
+    try {
+      const otlpExporter = new OTLPTraceExporter({
+        url: otlpEndpoint,
+      });
+      exporters.push(otlpExporter);
+    } catch (err) {
+      console.warn('Failed to initialize OTLPTraceExporter:', err.message);
+    }
+  }
+
+  // Jaeger exporter (environment-driven)
+  const jaegerEndpoint =
+    config.tracing.jaegerEndpoint || process.env.JAEGER_ENDPOINT;
+  if (jaegerEndpoint) {
     try {
       const require = createRequire(import.meta.url);
       const { JaegerExporter } = require('@opentelemetry/exporter-jaeger');
       const jaegerExporter = new JaegerExporter({
-        endpoint: config.tracing.jaegerEndpoint,
+        endpoint: jaegerEndpoint,
         username: process.env.JAEGER_USER,
         password: process.env.JAEGER_PASSWORD,
       });
@@ -111,10 +133,12 @@ export function initializeTracing() {
     }
   }
 
-  // Zipkin exporter
-  if (config.tracing.zipkinEndpoint) {
+  // Zipkin exporter (environment-driven)
+  const zipkinEndpoint =
+    config.tracing.zipkinEndpoint || process.env.ZIPKIN_ENDPOINT;
+  if (zipkinEndpoint) {
     const zipkinExporter = new ZipkinExporter({
-      url: config.tracing.zipkinEndpoint,
+      url: zipkinEndpoint,
     });
     exporters.push(zipkinExporter);
   }
@@ -150,6 +174,9 @@ export function initializeTracing() {
           enabled: true,
         },
         '@opentelemetry/instrumentation-ioredis': {
+          enabled: true,
+        },
+        '@opentelemetry/instrumentation-grpc': {
           enabled: true,
         },
       }),

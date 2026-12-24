@@ -13,6 +13,7 @@ import {
   compileDeterministic,
   resolveBuildEnvironment,
   verifySorobanSpecAndMetadata,
+  buildWasmMismatchReport,
   DeterministicCompileError,
 } from './compiler/compilerService.js';
 import { sanitizeDependenciesInput } from '../routes/compile_utils.js';
@@ -542,6 +543,23 @@ export class VerifyService {
     const match = localWasmHash === onChainWasmHash && specVerification.matched;
     const now = this.now();
 
+    // A whole-binary hash mismatch says nothing about where the two builds
+    // actually diverge, which makes an honest build indistinguishable from
+    // real tampering at a glance. Walk both binaries section-by-section and
+    // report the first one that actually differs instead of a bare
+    // WASM_HASH_MISMATCH.
+    let mismatchReport = null;
+    if (!match) {
+      try {
+        mismatchReport = buildWasmMismatchReport(compiledWasm, onChainWasm);
+      } catch (error) {
+        mismatchReport = {
+          matched: false,
+          error: `Unable to build a structured mismatch report: ${error.message}`,
+        };
+      }
+    }
+
     return {
       contractId,
       network,
@@ -556,6 +574,7 @@ export class VerifyService {
         : {
             code: 'WASM_HASH_MISMATCH',
             message: 'Compiled WASM hash does not match the on-chain WASM hash',
+            mismatchReport,
           },
       dependencies,
       metadata: {

@@ -22,6 +22,22 @@ const HEARTBEAT_INTERVAL_MS = 30_000; // ping every 30 s
 const MAX_MISSED_PONGS = 2; // terminate after 2 consecutive misses
 const MAX_CONNECTIONS_PER_IP = 10;
 
+// Slow-consumer backpressure (#2349). `socket.bufferedAmount` (native to the
+// `ws` library) tracks bytes queued by send() that haven't hit the OS socket
+// yet. Once a socket is behind the soft budget we stop queueing further
+// high-frequency (topic-tagged) events for it and instead remember that the
+// topic needs a resync, so one slow client can't accumulate unbounded queued
+// frames in server memory. Past the hard budget we cut the connection loose
+// entirely rather than let it keep growing.
+const BACKPRESSURE_SOFT_BUDGET_BYTES = 256 * 1024;
+const BACKPRESSURE_HARD_BUDGET_BYTES = 1024 * 1024;
+// Application-reserved close code (RFC 6455 4000-4999 range) so clients can
+// tell "evicted for being too slow, reconnect and resync" apart from a normal
+// disconnect or auth failure (which use 1008-range codes elsewhere in this
+// file, and 4001 is already used by websocketService.js's resume handshake).
+const BACKPRESSURE_CLOSE_CODE = 4008;
+const BACKPRESSURE_DRAIN_INTERVAL_MS = 2_000;
+
 export const REDIS_WS_CHANNELS = {
   BROADCAST: 'ws:broadcast',
   CONTRACT_EVENTS: 'ws:channel:contract-events',
@@ -33,12 +49,47 @@ const REDIS_BROADCAST_CHANNEL = REDIS_WS_CHANNELS.BROADCAST;
 
 let redisSubscriber = null;
 
-function safeSend(socket, message) {
+function evictSlowConsumer(socket) {
+  console.warn(
+    'WS backpressure: evicting slow consumer, bufferedAmount=',
+    socket.bufferedAmount
+  );
+  try {
+    socket.close(
+      BACKPRESSURE_CLOSE_CODE,
+      'Slow consumer: buffer budget exceeded, reconnect and resync'
+    );
+  } catch (_) {
+    if (typeof socket.terminate === 'function') socket.terminate();
+  }
+  if (socket.releaseIp) socket.releaseIp();
+  clients.delete(socket);
+  mediaSignaling.leave(socket);
+}
+
+function safeSend(socket, message, { topic = null } = {}) {
   try {
     const isOpen = socket.readyState === (WebSocket?.OPEN ?? 1);
-    if (isOpen) {
-      socket.send(message);
+    if (!isOpen) return;
+
+    const buffered = socket.bufferedAmount || 0;
+    if (buffered >= BACKPRESSURE_HARD_BUDGET_BYTES) {
+      evictSlowConsumer(socket);
+      return;
     }
+
+    if (topic && buffered >= BACKPRESSURE_SOFT_BUDGET_BYTES) {
+      // Behind budget: drop this event (it's already superseded by the time
+      // the client would catch up) instead of queueing it, and remember to
+      // tell the client to resync this topic once the socket drains.
+      if (!socket._pendingResyncTopics) {
+        socket._pendingResyncTopics = new Set();
+      }
+      socket._pendingResyncTopics.add(topic);
+      return;
+    }
+
+    socket.send(message);
   } catch (err) {
     console.error('WS send error:', err.message);
     if (typeof socket.terminate === 'function') {
@@ -47,6 +98,29 @@ function safeSend(socket, message) {
     if (socket.releaseIp) socket.releaseIp();
     clients.delete(socket);
     mediaSignaling.leave(socket);
+  }
+}
+
+// Flushes queued resync markers for sockets that have drained back under the
+// soft budget. Run periodically rather than on every send so a socket
+// recovering from a burst gets one coalesced marker per topic instead of a
+// marker per dropped event.
+function drainPendingResyncs() {
+  for (const socket of clients) {
+    if (!socket._pendingResyncTopics || socket._pendingResyncTopics.size === 0) {
+      continue;
+    }
+    const buffered = socket.bufferedAmount || 0;
+    if (buffered >= BACKPRESSURE_SOFT_BUDGET_BYTES) continue;
+
+    const topics = socket._pendingResyncTopics;
+    socket._pendingResyncTopics = new Set();
+    for (const topic of topics) {
+      safeSend(
+        socket,
+        safeStringify({ type: 'resync', topic, reason: 'backpressure-recovered' })
+      );
+    }
   }
 }
 
@@ -66,13 +140,17 @@ function broadcastLocal(message) {
   try {
     payload = typeof message === 'string' ? JSON.parse(message) : null;
   } catch (_) {}
+  // `type` is the closest thing this protocol has to a topic; events sharing
+  // a type are the ones it's safe to coalesce/drop under backpressure since a
+  // newer one fully supersedes an older one.
+  const topic = payload?.type || null;
   for (const socket of clients) {
     if (payload?.type === 'collaboration-yjs-update') {
       if (String(socket.projectId) === String(payload.projectId))
-        safeSend(socket, message);
+        safeSend(socket, message, { topic });
       continue;
     }
-    safeSend(socket, message);
+    safeSend(socket, message, { topic });
   }
 }
 
@@ -149,11 +227,16 @@ export function broadcastProjectRoom(projectId, payload) {
 
 let wssInstance = null;
 let activeHeartbeatTimer = null;
+let activeBackpressureDrainTimer = null;
 
 export function closeWebSocketServer() {
   if (activeHeartbeatTimer) {
     clearInterval(activeHeartbeatTimer);
     activeHeartbeatTimer = null;
+  }
+  if (activeBackpressureDrainTimer) {
+    clearInterval(activeBackpressureDrainTimer);
+    activeBackpressureDrainTimer = null;
   }
   if (wssInstance) {
     try {
@@ -444,6 +527,11 @@ export function setupWebSocketServer(httpServer) {
     }
   }, HEARTBEAT_INTERVAL_MS);
   activeHeartbeatTimer = heartbeatTimer;
+
+  activeBackpressureDrainTimer = setInterval(
+    drainPendingResyncs,
+    BACKPRESSURE_DRAIN_INTERVAL_MS
+  );
 }
 
 export {

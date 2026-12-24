@@ -333,6 +333,131 @@ function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+const WASM_SECTION_NAMES = {
+  0: 'custom',
+  1: 'type',
+  2: 'import',
+  3: 'function',
+  4: 'table',
+  5: 'memory',
+  6: 'global',
+  7: 'export',
+  8: 'start',
+  9: 'element',
+  10: 'code',
+  11: 'data',
+  12: 'datacount',
+};
+
+/**
+ * Walks every top-level section of a WASM binary in order, hashing each
+ * one's payload. Unlike extractWasmCustomSections (which only surfaces
+ * named custom sections), this covers the actual code/data/etc. sections
+ * too, so a divergence in compiled code - not just embedded metadata - can
+ * be localized to a specific section instead of only being visible as "the
+ * whole-binary hash didn't match."
+ */
+export function walkWasmSections(wasm) {
+  const buf = Buffer.isBuffer(wasm) ? wasm : Buffer.from(wasm);
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(WASM_MAGIC_HEADER)) {
+    throw new DeterministicCompileError(
+      'INVALID_WASM',
+      'WASM must use the standard WebAssembly binary header'
+    );
+  }
+
+  const sections = [];
+  let offset = 8;
+  let index = 0;
+
+  while (offset < buf.length) {
+    const sectionId = buf[offset++];
+    const { value: sectionSize, nextOffset: bodyStart } = readVarUint32(
+      buf,
+      offset
+    );
+    const bodyEnd = bodyStart + sectionSize;
+    if (bodyEnd > buf.length) {
+      throw new DeterministicCompileError(
+        'INVALID_WASM',
+        'WASM section length exceeds binary size'
+      );
+    }
+
+    const payload = buf.subarray(bodyStart, bodyEnd);
+    let customName = null;
+    if (sectionId === 0) {
+      const { value: nameLen, nextOffset: nameStart } = readVarUint32(
+        buf,
+        bodyStart
+      );
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd <= bodyEnd) {
+        customName = buf.subarray(nameStart, nameEnd).toString('utf8');
+      }
+    }
+
+    sections.push({
+      index,
+      sectionId,
+      name: customName || WASM_SECTION_NAMES[sectionId] || `unknown(${sectionId})`,
+      byteOffset: offset - 1,
+      byteLength: bodyEnd - (offset - 1),
+      hash: sha256Hex(payload),
+    });
+
+    offset = bodyEnd;
+    index += 1;
+  }
+
+  return sections;
+}
+
+/**
+ * Builds a structured, section-by-section comparison report between two
+ * WASM binaries instead of a single opaque pass/fail. `firstDivergence` is
+ * the earliest section (by file offset) whose hash differs, its own
+ * section/name/offset, and whether it is a genuine content mismatch or a
+ * structural one (a section present in only one binary, or the two
+ * binaries having a different number of sections past that point).
+ */
+export function buildWasmMismatchReport(localWasm, onChainWasm) {
+  const localSections = walkWasmSections(localWasm);
+  const onChainSections = walkWasmSections(onChainWasm);
+
+  const maxLength = Math.max(localSections.length, onChainSections.length);
+  const comparisons = [];
+  let firstDivergence = null;
+
+  for (let i = 0; i < maxLength; i++) {
+    const local = localSections[i] || null;
+    const onChain = onChainSections[i] || null;
+    const matched = Boolean(
+      local && onChain && local.hash === onChain.hash && local.sectionId === onChain.sectionId
+    );
+
+    const comparison = {
+      index: i,
+      local: local ? { ...local } : null,
+      onChain: onChain ? { ...onChain } : null,
+      matched,
+      structuralMismatch: !local || !onChain,
+    };
+    comparisons.push(comparison);
+
+    if (!matched && !firstDivergence) {
+      firstDivergence = comparison;
+    }
+  }
+
+  return {
+    matched: firstDivergence === null,
+    totalSections: maxLength,
+    firstDivergence,
+    comparisons,
+  };
+}
+
 /**
  * Extracts Soroban embedded build metadata (`contractenvmetav0`, `contractmetav0`)
  * and contract specification (`contractspecv0` / soroban-spec) from a WASM binary.
@@ -515,5 +640,7 @@ export default {
   extractWasmCustomSections,
   extractSorobanMetadataAndSpec,
   verifySorobanSpecAndMetadata,
+  walkWasmSections,
+  buildWasmMismatchReport,
   compileDeterministic,
 };

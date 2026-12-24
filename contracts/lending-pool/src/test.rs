@@ -465,3 +465,138 @@ fn test_unbid_auction_fallback_with_partial_stability_and_socialization() {
     let auction = client.get_auction(&auction_id);
     assert_eq!(auction.phase, AuctionPhase::Socialized);
 }
+
+// ── Read-only reentrancy guard (issue #2314) ─────────────────────────────────
+
+mod reentrancy_tests {
+    use super::setup;
+    use crate::{reentrancy, Error, LendingPool, LendingPoolClient};
+    use soroban_sdk::{contract, contractimpl, testutils::Address as _, Address, Env};
+
+    /// A receiver that, when called back mid-operation, tries to read the
+    /// pool's share price and act on it (the read-only reentrancy pattern).
+    #[contract]
+    pub struct MaliciousReceiver;
+
+    #[contractimpl]
+    impl MaliciousReceiver {
+        pub fn on_callback(env: Env, pool: Address) -> i128 {
+            LendingPoolClient::new(&env, &pool).s_token_to_underlying(&1_000)
+        }
+    }
+
+    /// Put the pool into its "mid-execution" state: lock held, then the
+    /// aggregates are partially updated as they would be inside an operation.
+    fn enter_mid_execution(env: &Env, pool: &Address) {
+        env.as_contract(pool, || {
+            reentrancy::lock(env).unwrap();
+            crate::set_total_deposited(env, 1);
+            crate::set_total_borrowed(env, 999_999);
+        });
+    }
+
+    #[test]
+    fn test_unlocked_by_default_and_after_operations() {
+        let (env, client, _) = setup();
+        assert!(!client.is_locked());
+        let user = Address::generate(&env);
+        client.deposit(&user, &10_000);
+        assert!(!client.is_locked());
+    }
+
+    #[test]
+    fn test_share_and_stats_queries_return_settled_values_mid_execution() {
+        let (env, client, _) = setup();
+        let user = Address::generate(&env);
+        client.deposit(&user, &10_000);
+        client.borrow(&user, &2_000);
+        let settled_stats = client.get_stats();
+        let settled_share = client.s_token_to_underlying(&1_000);
+        let settled_util = client.get_utilization();
+
+        enter_mid_execution(&env, &client.address);
+        assert!(client.is_locked());
+        assert_eq!(client.get_stats(), settled_stats);
+        assert_eq!(client.s_token_to_underlying(&1_000), settled_share);
+        assert_eq!(client.get_utilization(), settled_util);
+        assert_eq!(client.get_borrow_rate(), settled_stats.borrow_apr_bps);
+    }
+
+    #[test]
+    fn test_price_query_returns_pre_call_price_mid_execution() {
+        let (env, client, admin) = setup();
+        client.submit_price(&admin, &1, &1_000);
+        env.as_contract(&client.address, || {
+            reentrancy::lock(&env).unwrap();
+            // Partially-applied price update inside an operation.
+            let mut feed = crate::get_price_feed(&env);
+            let mut entry = feed.get(1).unwrap();
+            entry.price = 1_400;
+            feed.set(1, entry);
+            crate::set_price_feed(&env, &feed);
+        });
+        assert_eq!(client.get_price(&1), 1_000);
+    }
+
+    #[test]
+    fn test_position_queries_revert_mid_execution() {
+        let (env, client, _) = setup();
+        let user = Address::generate(&env);
+        client.deposit(&user, &10_000);
+        enter_mid_execution(&env, &client.address);
+        // These views return plain values, so the revert surfaces as a host error.
+        let reentrant = soroban_sdk::Error::from_contract_error(Error::Reentrant as u32);
+        assert_eq!(client.try_get_user_position(&user), Err(Ok(reentrant)));
+        assert_eq!(client.try_get_health_factor(&user), Err(Ok(reentrant)));
+        assert_eq!(client.try_get_stability_pool_balance(), Err(Ok(reentrant)));
+    }
+
+    #[test]
+    fn test_state_changing_calls_rejected_while_locked() {
+        let (env, client, _) = setup();
+        let user = Address::generate(&env);
+        enter_mid_execution(&env, &client.address);
+        assert_eq!(client.try_deposit(&user, &10_000), Err(Ok(Error::Reentrant)));
+        assert_eq!(client.try_accrue_interest(), Err(Ok(Error::Reentrant)));
+    }
+
+    #[test]
+    fn test_malicious_receiver_cannot_read_manipulated_share_price() {
+        let (env, client, _) = setup();
+        let user = Address::generate(&env);
+        client.deposit(&user, &10_000);
+        let settled_share = client.s_token_to_underlying(&1_000);
+        let receiver = env.register_contract(None, MaliciousReceiver);
+        let receiver_client = MaliciousReceiverClient::new(&env, &receiver);
+
+        // Callback issued from inside the pool's own frame, mid-operation.
+        let pool = client.address.clone();
+        let outcome = env.as_contract(&pool, || {
+            reentrancy::lock(&env).unwrap();
+            crate::set_total_deposited(&env, 1);
+            let result = receiver_client.try_on_callback(&pool);
+            reentrancy::unlock(&env);
+            result
+        });
+
+        // Either the host rejects the re-entry, or the query served the
+        // settled share price; the manipulated value is never observable.
+        match outcome {
+            Err(_) => {}
+            Ok(Ok(value)) => assert_eq!(value, settled_share),
+            Ok(Err(_)) => panic!("unexpected conversion error"),
+        }
+    }
+
+    #[test]
+    fn test_guard_rejects_nested_lock() {
+        let (env, client, _) = setup();
+        env.as_contract(&client.address, || {
+            reentrancy::lock(&env).unwrap();
+            assert_eq!(reentrancy::lock(&env), Err(Error::Reentrant));
+            reentrancy::unlock(&env);
+            assert!(!reentrancy::is_locked(&env));
+        });
+        let _ = LendingPool;
+    }
+}

@@ -35,6 +35,30 @@
 // | FundingAccumulator | i64           | Running sum of funding rates (bps × 1e6) |
 // | Position(id)       | Position      | Per-position state                       |
 // | FundingSnapshot(id)| i64           | Accumulator snapshot at open              |
+// | FundingParams      | FundingParams | Governance caps, tolerance, bands         |
+// | IndexTwap          | IndexTwap     | Time-weighted index accumulator           |
+// | DeviationBuffer    | i128          | Excess funding withheld by the cap        |
+//
+// ## Funding guard (CONTRACT-211)
+//
+// * **Cap and deviation buffer.** The applied per-interval rate is clamped to
+//   the governance-set `max_rate_bps` (never above the hard 500 bps ceiling).
+//   Whatever the raw premium exceeds the cap by is *not* charged to traders;
+//   it accrues into `DeviationBuffer` (bps x 1e6 per period, like the
+//   accumulator) for later governance handling.
+// * **Dual-source agreement.** Every index print also feeds a time-weighted
+//   average (TWAP) over the current funding interval. A raw rate within
+//   `confirm_threshold_bps` applies from the spot index alone; a larger one is
+//   applied only if spot and TWAP agree within `source_tolerance_bps`.
+//   Otherwise funding is frozen (rate 0, nothing accrues) until the sources
+//   agree again.
+// * **Liquidation backstop.** Liquidations (not funding) halt while the
+//   mark/index deviation exceeds `critical_band_bps`, and at most
+//   `max_liquidations_per_ledger` positions can be liquidated per ledger, so a
+//   bad print cannot cascade through the book in one ledger.
+//
+// With the cap, a position of notional `size` is charged at most
+// `size * max_rate_bps * 3 / 10_000` per day (three intervals).
 
 #![no_std]
 
@@ -52,6 +76,18 @@ const FUNDING_PERIOD_SECS: u64 = 8 * 3600;
 const MAX_LEVERAGE: u32 = 100;
 /// Maintenance margin threshold (5 % of notional).
 const MAINTENANCE_MARGIN_BPS: i128 = 500;
+/// Default governance cap on the applied per-interval rate.
+const DEFAULT_MAX_RATE_BPS: u32 = 500;
+/// Raw rates up to this magnitude apply from the spot index alone.
+const DEFAULT_CONFIRM_THRESHOLD_BPS: u32 = 50;
+/// Spot and TWAP index must agree within this band to apply a larger rate.
+const DEFAULT_SOURCE_TOLERANCE_BPS: u32 = 200;
+/// Liquidations halt while |mark - index| / index exceeds this band.
+const DEFAULT_CRITICAL_BAND_BPS: u32 = 2_000;
+/// Default bound on liquidations per ledger.
+const DEFAULT_MAX_LIQUIDATIONS_PER_LEDGER: u32 = 3;
+/// Raw premia are clamped to this magnitude before bookkeeping.
+const RAW_RATE_LIMIT_BPS: i128 = 1_000_000;
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -73,6 +109,11 @@ pub enum Error {
     ArithmeticOverflow = 12,
     FundingNotDue = 13,
     InvalidFundingRate = 14,
+    /// Mark/index deviation is beyond the critical band; liquidations wait.
+    LiquidationsHalted = 15,
+    /// This ledger already processed `max_liquidations_per_ledger`.
+    LiquidationLimitReached = 16,
+    InvalidParams = 17,
 }
 
 // ─── Storage types ────────────────────────────────────────────────────────────
@@ -149,6 +190,35 @@ pub struct FundingSettlement {
     pub timestamp: u64,
 }
 
+/// Governance-controlled funding and liquidation guard parameters.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FundingParams {
+    /// Cap on the applied per-interval rate (1..=500 bps).
+    pub max_rate_bps: u32,
+    /// Raw rates up to this magnitude skip the dual-source check.
+    pub confirm_threshold_bps: u32,
+    /// Maximum spot/TWAP disagreement for applying a larger rate.
+    pub source_tolerance_bps: u32,
+    /// Mark/index deviation above which liquidations halt.
+    pub critical_band_bps: u32,
+    /// Bound on liquidations per ledger.
+    pub max_liquidations_per_ledger: u32,
+}
+
+/// Time-weighted index accumulator. `anchor_*` marks the start of the
+/// current funding interval.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexTwap {
+    pub cumulative: i128,
+    pub last_price: i128,
+    pub last_ts: u64,
+    pub anchor_cumulative: i128,
+    pub anchor_ts: u64,
+    pub anchor_price: i128,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -164,6 +234,15 @@ pub enum DataKey {
     /// Per-position funding snapshot at the time the position was opened.
     FundingSnapshot(u64),
     Position(u64),
+    FundingParams,
+    IndexTwap,
+    /// Raw premium minus applied rate (bps) for the current interval.
+    FundingExcessBps,
+    /// Excess funding withheld by the cap (bps x 1e6 per period).
+    DeviationBuffer,
+    FundingFrozen,
+    /// `(ledger sequence, liquidations in that ledger)`.
+    LiquidationLedger,
 }
 
 // ─── Contract ─────────────────────────────────────────────────────────────────
@@ -233,8 +312,58 @@ impl Perpetuals {
         env.storage()
             .instance()
             .set(&DataKey::FundingRate, &funding);
+        env.storage().instance().set(
+            &DataKey::FundingParams,
+            &FundingParams {
+                max_rate_bps: DEFAULT_MAX_RATE_BPS,
+                confirm_threshold_bps: DEFAULT_CONFIRM_THRESHOLD_BPS,
+                source_tolerance_bps: DEFAULT_SOURCE_TOLERANCE_BPS,
+                critical_band_bps: DEFAULT_CRITICAL_BAND_BPS,
+                max_liquidations_per_ledger: DEFAULT_MAX_LIQUIDATIONS_PER_LEDGER,
+            },
+        );
+        let now = env.ledger().timestamp();
+        env.storage().instance().set(
+            &DataKey::IndexTwap,
+            &IndexTwap {
+                cumulative: 0,
+                last_price: index_price,
+                last_ts: now,
+                anchor_cumulative: 0,
+                anchor_ts: now,
+                anchor_price: index_price,
+            },
+        );
 
         env.events().publish((symbol_short!("init"),), admin);
+        Ok(())
+    }
+
+    /// Governance update of the funding cap, dual-source tolerance and
+    /// liquidation backstop. Admin only. Funding accrued so far is settled
+    /// into the accumulator at the old parameters first.
+    pub fn set_funding_params(
+        env: Env,
+        admin: Address,
+        params: FundingParams,
+    ) -> Result<(), Error> {
+        Self::assert_admin(&env, &admin)?;
+        if params.max_rate_bps == 0
+            || i64::from(params.max_rate_bps) > MAX_FUNDING_RATE_BPS
+            || params.confirm_threshold_bps > params.max_rate_bps
+            || params.source_tolerance_bps == 0
+            || params.source_tolerance_bps > 10_000
+            || params.critical_band_bps == 0
+            || params.critical_band_bps > 10_000
+            || params.max_liquidations_per_ledger == 0
+        {
+            return Err(Error::InvalidParams);
+        }
+        Self::accrue_funding(&env)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::FundingParams, &params);
+        env.events().publish((symbol_short!("fund_par"),), params);
         Ok(())
     }
 
@@ -267,6 +396,7 @@ impl Perpetuals {
             return Err(Error::InvalidPrice);
         }
         Self::accrue_funding(&env)?;
+        Self::record_index(&env, index_price)?;
         let mut funding: FundingRate = env
             .storage()
             .instance()
@@ -274,8 +404,8 @@ impl Perpetuals {
             .ok_or(Error::NotInitialized)?;
         funding.index_price = index_price;
         funding.last_update = env.ledger().timestamp();
-        // Recompute funding rate bps
-        funding.rate_bps = Self::compute_rate_bps(funding.mark_price, index_price);
+        // Recompute the guarded funding rate (cap, buffer, dual-source check).
+        funding.rate_bps = Self::resolve_rate(&env, funding.mark_price, index_price)?;
         env.storage()
             .instance()
             .set(&DataKey::FundingRate, &funding);
@@ -312,8 +442,10 @@ impl Perpetuals {
             .get(&DataKey::VammConfig)
             .ok_or(Error::NotInitialized)?;
         funding.mark_price = Self::vamm_mark_price_from(&vamm)?;
-        funding.rate_bps = Self::compute_rate_bps(funding.mark_price, funding.index_price);
+        funding.rate_bps = Self::resolve_rate(&env, funding.mark_price, funding.index_price)?;
         funding.last_update = now;
+        // The next interval's TWAP starts here.
+        Self::anchor_twap(&env)?;
 
         env.storage()
             .instance()
@@ -631,14 +763,32 @@ impl Perpetuals {
             .get(&DataKey::VammConfig)
             .ok_or(Error::NotInitialized)?;
         let current_price = Self::vamm_mark_price_from(&vamm)?;
-
+        let params = Self::params(&env)?;
+        // Backstop: no liquidations while mark and index are dislocated.
+        if Self::mark_index_deviation_bps(&env, current_price)?
+            > i128::from(params.critical_band_bps)
+        {
+            return Err(Error::LiquidationsHalted);
+        }
+        // Bound the cascade length per ledger.
+        let seq = env.ledger().sequence();
+        let (last_seq, done): (u32, u32) = env
+            .storage()
+            .instance()
+            .get(&DataKey::LiquidationLedger)
+            .unwrap_or((0, 0));
+        let done = if last_seq == seq { done } else { 0 };
+        if done >= params.max_liquidations_per_ledger {
+            return Err(Error::LiquidationLimitReached);
+        }
         let (portfolio_equity, maintenance_threshold) =
             Self::portfolio_margin(&env, &pos.trader, current_price)?;
-
         if portfolio_equity > maintenance_threshold {
             return Err(Error::InsufficientMargin);
         }
-
+        env.storage()
+            .instance()
+            .set(&DataKey::LiquidationLedger, &(seq, done + 1));
         pos.status = PositionStatus::Liquidated;
         env.storage()
             .persistent()
@@ -683,6 +833,41 @@ impl Perpetuals {
             .instance()
             .get(&DataKey::FundingRate)
             .ok_or(Error::NotInitialized)
+    }
+
+    pub fn get_funding_params(env: Env) -> Result<FundingParams, Error> {
+        Self::params(&env)
+    }
+
+    /// Time-weighted index price over the current funding interval.
+    pub fn twap_index_price(env: Env) -> Result<i128, Error> {
+        Self::twap_price(&env)
+    }
+
+    /// Excess funding withheld by the cap so far (bps x 1e6 per period).
+    pub fn get_deviation_buffer(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::DeviationBuffer)
+            .unwrap_or(0)
+    }
+
+    /// True while spot and TWAP disagree and funding accrual is frozen.
+    pub fn is_funding_frozen(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::FundingFrozen)
+            .unwrap_or(false)
+    }
+
+    /// `(halted, deviation_bps)` of the liquidation backstop right now.
+    pub fn liquidation_guard(env: Env) -> Result<(bool, i128), Error> {
+        let mark = Self::mark_price(env.clone())?;
+        let deviation = Self::mark_index_deviation_bps(&env, mark)?;
+        Ok((
+            deviation > i128::from(Self::params(&env)?.critical_band_bps),
+            deviation,
+        ))
     }
 
     pub fn get_funding_accumulator(env: Env) -> i64 {
@@ -759,6 +944,28 @@ impl Perpetuals {
             .unwrap_or(now);
         let accrued = Self::funding_accumulator_at(env)?;
         if now > last_accrual {
+            // Excess above the cap accrues into the buffer, not to traders.
+            let excess: i64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::FundingExcessBps)
+                .unwrap_or(0);
+            if excess != 0 {
+                let elapsed = i128::from(now - last_accrual);
+                let withheld =
+                    i128::from(excess) * 1_000_000 * elapsed / i128::from(FUNDING_PERIOD_SECS);
+                let buffer: i128 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::DeviationBuffer)
+                    .unwrap_or(0);
+                env.storage().instance().set(
+                    &DataKey::DeviationBuffer,
+                    &buffer
+                        .checked_add(withheld)
+                        .ok_or(Error::ArithmeticOverflow)?,
+                );
+            }
             env.storage()
                 .instance()
                 .set(&DataKey::FundingAccumulator, &accrued);
@@ -877,16 +1084,157 @@ impl Perpetuals {
         Ok(())
     }
 
-    /// Compute the 8-hour funding rate in basis points, clamped to ±500 bps.
-    ///
-    /// `rate_bps = (mark - index) * 10_000 / index`
-    fn compute_rate_bps(mark_price: i128, index_price: i128) -> i32 {
-        if index_price == 0 {
+    /// Raw mark/index premium in bps, bounded for safe bookkeeping.
+    fn raw_rate_bps(mark_price: i128, index_price: i128) -> i128 {
+        if index_price <= 0 {
             return 0;
         }
-        let raw: i64 = ((mark_price - index_price) * 10_000 / index_price) as i64;
-        let clamped = raw.clamp(-MAX_FUNDING_RATE_BPS, MAX_FUNDING_RATE_BPS);
-        clamped as i32
+        ((mark_price - index_price) * 10_000 / index_price)
+            .clamp(-RAW_RATE_LIMIT_BPS, RAW_RATE_LIMIT_BPS)
+    }
+
+    fn params(env: &Env) -> Result<FundingParams, Error> {
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::FundingParams)
+            .unwrap_or(FundingParams {
+                max_rate_bps: DEFAULT_MAX_RATE_BPS,
+                confirm_threshold_bps: DEFAULT_CONFIRM_THRESHOLD_BPS,
+                source_tolerance_bps: DEFAULT_SOURCE_TOLERANCE_BPS,
+                critical_band_bps: DEFAULT_CRITICAL_BAND_BPS,
+                max_liquidations_per_ledger: DEFAULT_MAX_LIQUIDATIONS_PER_LEDGER,
+            }))
+    }
+
+    /// Applies the funding guard and returns the rate to charge.
+    ///
+    /// Band events (`"dev_band"`): 0 = within the confirm threshold,
+    /// 1 = confirmed by TWAP, 2 = confirmed and capped, 3 = frozen.
+    fn resolve_rate(env: &Env, mark_price: i128, spot_index: i128) -> Result<i32, Error> {
+        let params = Self::params(env)?;
+        let raw = Self::raw_rate_bps(mark_price, spot_index);
+        let cap = i128::from(params.max_rate_bps);
+        let twap = Self::twap_price(env)?;
+
+        let (applied, frozen, band) = if raw.abs() <= i128::from(params.confirm_threshold_bps) {
+            (raw, false, 0u32)
+        } else {
+            let disagreement = if twap > 0 {
+                (spot_index - twap).abs() * 10_000 / twap
+            } else {
+                i128::MAX
+            };
+            if disagreement > i128::from(params.source_tolerance_bps) {
+                env.events().publish(
+                    (symbol_short!("fund_frz"),),
+                    (spot_index, twap, disagreement),
+                );
+                (0, true, 3)
+            } else {
+                let applied = raw.clamp(-cap, cap);
+                (applied, false, if applied == raw { 1 } else { 2 })
+            }
+        };
+        let excess = if frozen { 0 } else { raw - applied };
+        env.storage()
+            .instance()
+            .set(&DataKey::FundingExcessBps, &(excess as i64));
+        env.storage()
+            .instance()
+            .set(&DataKey::FundingFrozen, &frozen);
+        if excess != 0 {
+            env.events()
+                .publish((symbol_short!("fund_cap"),), (raw, applied, excess));
+        }
+        env.events().publish(
+            (symbol_short!("dev_band"), band),
+            (raw, applied, spot_index, twap),
+        );
+        Ok(applied as i32)
+    }
+
+    /// |mark - index| / index in bps against the latest index print.
+    fn mark_index_deviation_bps(env: &Env, mark_price: i128) -> Result<i128, Error> {
+        let funding: FundingRate = env
+            .storage()
+            .instance()
+            .get(&DataKey::FundingRate)
+            .ok_or(Error::NotInitialized)?;
+        if funding.index_price <= 0 {
+            return Ok(i128::MAX);
+        }
+        Ok((mark_price - funding.index_price).abs() * 10_000 / funding.index_price)
+    }
+
+    fn twap_state(env: &Env) -> Result<IndexTwap, Error> {
+        match env.storage().instance().get(&DataKey::IndexTwap) {
+            Some(state) => Ok(state),
+            None => {
+                // Markets initialised before the TWAP existed start one now.
+                let funding: FundingRate = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::FundingRate)
+                    .ok_or(Error::NotInitialized)?;
+                let now = env.ledger().timestamp();
+                Ok(IndexTwap {
+                    cumulative: 0,
+                    last_price: funding.index_price,
+                    last_ts: now,
+                    anchor_cumulative: 0,
+                    anchor_ts: now,
+                    anchor_price: funding.index_price,
+                })
+            }
+        }
+    }
+
+    /// Cumulative price-seconds up to now.
+    fn twap_cumulative_now(env: &Env, state: &IndexTwap) -> Result<i128, Error> {
+        let now = env.ledger().timestamp();
+        let elapsed = i128::from(now.saturating_sub(state.last_ts));
+        state
+            .last_price
+            .checked_mul(elapsed)
+            .and_then(|v| v.checked_add(state.cumulative))
+            .ok_or(Error::ArithmeticOverflow)
+    }
+
+    /// TWAP over the current interval. With no elapsed time it is the price
+    /// at the interval start, so a print in the same second as the anchor
+    /// cannot confirm itself.
+    fn twap_price(env: &Env) -> Result<i128, Error> {
+        let state = Self::twap_state(env)?;
+        let now = env.ledger().timestamp();
+        let elapsed = now.saturating_sub(state.anchor_ts);
+        if elapsed == 0 {
+            return Ok(state.anchor_price);
+        }
+        let cumulative = Self::twap_cumulative_now(env, &state)?;
+        Ok((cumulative - state.anchor_cumulative) / i128::from(elapsed))
+    }
+
+    /// Folds the previous price into the accumulator, then records a new one.
+    fn record_index(env: &Env, price: i128) -> Result<(), Error> {
+        let mut state = Self::twap_state(env)?;
+        state.cumulative = Self::twap_cumulative_now(env, &state)?;
+        state.last_price = price;
+        state.last_ts = env.ledger().timestamp();
+        env.storage().instance().set(&DataKey::IndexTwap, &state);
+        Ok(())
+    }
+
+    /// Starts a new TWAP interval at the current time.
+    fn anchor_twap(env: &Env) -> Result<(), Error> {
+        let mut state = Self::twap_state(env)?;
+        state.cumulative = Self::twap_cumulative_now(env, &state)?;
+        state.last_ts = env.ledger().timestamp();
+        state.anchor_cumulative = state.cumulative;
+        state.anchor_ts = state.last_ts;
+        state.anchor_price = state.last_price;
+        env.storage().instance().set(&DataKey::IndexTwap, &state);
+        Ok(())
     }
 
     // ── Auth helpers ──────────────────────────────────────────────────────────
@@ -1061,10 +1409,15 @@ mod tests {
         let pos_before = client.get_position(&pos_id);
         let col_before = pos_before.collateral;
 
-        // Raise mark above index so longs pay
+        // Raise mark above index so longs pay. A sudden print disagrees with
+        // the interval TWAP and freezes funding; once the TWAP has caught up
+        // at the next interval the (capped) rate applies.
         client.update_index_price(&admin, &(IDX / 2)); // index drops → premium rises
+        assert!(client.is_funding_frozen());
         env.ledger().set_timestamp(FUNDING_PERIOD_SECS + 1);
-
+        client.update_funding_rate();
+        assert!(!client.is_funding_frozen());
+        env.ledger().set_timestamp(2 * FUNDING_PERIOD_SECS + 2);
         let result = client.settle_funding();
         assert!(result.longs_pay, "longs should pay when mark > index");
         assert!(result.total_payments > 0);
@@ -1098,5 +1451,162 @@ mod tests {
         // leverage > MAX (101)
         let e2 = client.try_open_position(&trader, &true, &100_000, &101, &50_000);
         assert_eq!(e2, Err(Ok(Error::InvalidLeverage)));
+    }
+
+    // ── Funding guard (CONTRACT-211) ─────────────────────────────────────────
+
+    fn params(max_rate: u32) -> FundingParams {
+        FundingParams {
+            max_rate_bps: max_rate,
+            confirm_threshold_bps: 50,
+            source_tolerance_bps: 200,
+            critical_band_bps: 2_000,
+            max_liquidations_per_ledger: 3,
+        }
+    }
+
+    #[test]
+    fn test_small_premium_applies_without_twap_confirmation() {
+        let (_env, admin, client) = setup();
+        // 0.2% premium: within the confirm threshold, applies immediately.
+        client.update_index_price(&admin, &(IDX - IDX / 500));
+        assert!(!client.is_funding_frozen());
+        assert_eq!(client.get_funding_rate().rate_bps, 20);
+    }
+
+    #[test]
+    fn test_disagreeing_sources_freeze_funding_accrual() {
+        let (env, admin, client) = setup();
+        client.update_index_price(&admin, &(IDX * 8 / 10));
+        assert!(client.is_funding_frozen());
+        assert_eq!(client.get_funding_rate().rate_bps, 0);
+        // Nothing accrues while frozen.
+        env.ledger().set_timestamp(FUNDING_PERIOD_SECS / 2);
+        client.update_index_price(&admin, &(IDX * 8 / 10));
+        assert_eq!(client.get_funding_accumulator(), 0);
+    }
+
+    #[test]
+    fn test_cap_withholds_excess_into_deviation_buffer() {
+        let (env, admin, client) = setup();
+        client.set_funding_params(&admin, &params(100));
+        client.update_index_price(&admin, &(IDX * 9 / 10));
+        env.ledger().set_timestamp(FUNDING_PERIOD_SECS + 1);
+        // TWAP over the interval now equals the spot print: sources agree.
+        let rate = client.update_funding_rate();
+        assert_eq!(rate, 100, "applied rate clamped to the governance cap");
+        let raw = (IDX - IDX * 9 / 10) * 10_000 / (IDX * 9 / 10);
+        env.ledger().set_timestamp(2 * FUNDING_PERIOD_SECS + 1);
+        client.settle_funding();
+        // One full period of (raw - cap) is withheld, not charged.
+        assert_eq!(client.get_deviation_buffer(), (raw - 100) * 1_000_000);
+        assert_eq!(client.get_funding_accumulator(), 100 * 1_000_000);
+    }
+
+    #[test]
+    fn test_funding_params_are_validated_and_admin_only() {
+        let (env, admin, client) = setup();
+        assert_eq!(
+            client.try_set_funding_params(&admin, &params(0)),
+            Err(Ok(Error::InvalidParams))
+        );
+        assert_eq!(
+            client.try_set_funding_params(&admin, &params(501)),
+            Err(Ok(Error::InvalidParams))
+        );
+        let mut p = params(40);
+        p.confirm_threshold_bps = 50;
+        assert_eq!(
+            client.try_set_funding_params(&admin, &p),
+            Err(Ok(Error::InvalidParams))
+        );
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_set_funding_params(&stranger, &params(100)),
+            Err(Ok(Error::Unauthorized))
+        );
+        client.set_funding_params(&admin, &params(100));
+        assert_eq!(client.get_funding_params().max_rate_bps, 100);
+    }
+
+    #[test]
+    fn test_liquidations_halt_beyond_critical_band() {
+        let (env, admin, client) = setup();
+        let trader = Address::generate(&env);
+        let id = client.open_position(&trader, &true, &10_000_000, &100, &1);
+        assert!(client.is_liquidatable(&id));
+        // Index print 30% away from mark: liquidations wait, funding does not.
+        client.update_index_price(&admin, &(IDX * 7 / 10));
+        assert!(client.liquidation_guard().0);
+        let keeper = Address::generate(&env);
+        assert_eq!(
+            client.try_liquidate_position(&keeper, &id),
+            Err(Ok(Error::LiquidationsHalted))
+        );
+        client.update_index_price(&admin, &IDX);
+        client.liquidate_position(&keeper, &id);
+    }
+
+    #[test]
+    fn test_liquidations_are_bounded_per_ledger() {
+        let (env, _admin, client) = setup();
+        let keeper = Address::generate(&env);
+        let ids: std::vec::Vec<u64> = (0..4)
+            .map(|_| client.open_position(&Address::generate(&env), &true, &1_000_000, &100, &1))
+            .collect();
+        for id in &ids[..3] {
+            client.liquidate_position(&keeper, id);
+        }
+        assert_eq!(
+            client.try_liquidate_position(&keeper, &ids[3]),
+            Err(Ok(Error::LiquidationLimitReached))
+        );
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 1);
+        client.liquidate_position(&keeper, &ids[3]);
+    }
+
+    /// Property: whatever the index prints, a position is never charged more
+    /// than `size * max_rate * 3 / 10_000` per day.
+    #[test]
+    fn test_property_daily_funding_charge_is_bounded() {
+        let (env, admin, client) = setup();
+        client.set_funding_params(&admin, &params(100));
+        let trader = Address::generate(&env);
+        let size = 50_000_000i128;
+        let id = client.open_position(&trader, &true, &size, &10, &1_000_000_000);
+        let mut seed: u64 = 42;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let mut t = 0u64;
+        let mut settled_at = 0u64;
+        for _day in 0..10 {
+            let before = client.get_position(&id).collateral;
+            for _ in 0..3 {
+                // Random prints, including wild dislocations, within the day.
+                for _ in 0..3 {
+                    t += 1 + next() % (FUNDING_PERIOD_SECS / 3);
+                    env.ledger().set_timestamp(t);
+                    let price = IDX / 4 + (next() as i128 % (IDX * 3));
+                    client.update_index_price(&admin, &price);
+                }
+                t = t.max((t / FUNDING_PERIOD_SECS + 1) * FUNDING_PERIOD_SECS);
+                env.ledger().set_timestamp(t);
+                let _ = client.try_update_funding_rate();
+            }
+            client.settle_funding();
+            let charged = (before - client.get_position(&id).collateral).abs();
+            // |applied rate| <= cap at all times, so the charge over the
+            // elapsed time is at most size * cap * elapsed / interval; over a
+            // day (three intervals) that is size * cap * 3 / 10_000.
+            let elapsed = i128::from(t - settled_at);
+            let bound = size * 100 * elapsed / i128::from(FUNDING_PERIOD_SECS) / 10_000 + 1;
+            assert!(charged <= bound, "funding charge exceeded the cap bound");
+            settled_at = t;
+        }
     }
 }

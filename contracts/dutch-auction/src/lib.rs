@@ -27,6 +27,26 @@ pub enum Error {
     TooManyBids = 13,
 }
 
+/// How the winner's price is set at settlement.
+///
+/// Bids are sealed (commit-reveal), so none is visible while commitments are
+/// open and a mempool observer has nothing to front-run. The pricing mode then
+/// decides what the highest revealed bidder pays.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PricingMode {
+    /// The winner pays their own bid.
+    FirstPrice,
+    /// Vickrey: the winner pays the second-highest revealed bid, or the
+    /// reserve when they are the only revealed bidder.
+    SecondPrice,
+    /// The winner pays the decay curve's price at reveal close. The curve
+    /// falls linearly from `start_price` at `start` to `reserve` after
+    /// `decay_duration` seconds. If the highest bid is below that price, the
+    /// lot is unsold.
+    DecayAtRevealClose,
+}
+
 /// One immutable auction per deployment. Times are ledger timestamps in seconds.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +63,11 @@ pub struct AuctionConfig {
     pub extension_window: u64,
     pub extension_seconds: u64,
     pub max_extensions: u32,
+    pub pricing: PricingMode,
+    /// Decay curve start price (DecayAtRevealClose only).
+    pub start_price: i128,
+    /// Seconds for the decay curve to reach the reserve (DecayAtRevealClose only).
+    pub decay_duration: u64,
 }
 
 #[contracttype]
@@ -57,6 +82,10 @@ pub struct Auction {
     pub winner: Option<Address>,
     pub winning_bid: i128,
     pub winning_order: u32,
+    /// Highest revealed bid other than the winner's (0 if none).
+    pub second_bid: i128,
+    /// Price the winner paid, set at settlement.
+    pub clearing_price: i128,
     pub settled: bool,
 }
 
@@ -82,6 +111,38 @@ enum DataKey {
 pub trait NftInterface {
     fn owner_of(env: Env, token_id: u64) -> Address;
     fn transfer_from(env: Env, caller: Address, from: Address, to: Address, token_id: u64);
+}
+
+/// Price on the decay curve at timestamp `at`.
+pub fn decay_price(config: &AuctionConfig, at: u64) -> i128 {
+    if at <= config.start {
+        return config.start_price;
+    }
+    let elapsed = at - config.start;
+    if elapsed >= config.decay_duration {
+        return config.reserve;
+    }
+    let drop = (config.start_price - config.reserve) * i128::from(elapsed)
+        / i128::from(config.decay_duration);
+    config.start_price - drop
+}
+
+/// The price the highest revealed bidder pays, or None when the lot is unsold.
+fn clearing_price(auction: &Auction) -> Option<i128> {
+    auction.winner.as_ref()?;
+    let config = &auction.config;
+    match config.pricing {
+        PricingMode::FirstPrice => Some(auction.winning_bid),
+        PricingMode::SecondPrice => Some(auction.second_bid.max(config.reserve)),
+        PricingMode::DecayAtRevealClose => {
+            let price = decay_price(config, auction.reveal_end);
+            if auction.winning_bid >= price {
+                Some(price)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn save_auction(env: &Env, auction: &Auction) {
@@ -149,6 +210,10 @@ impl DutchAuction {
             || config.seller == address
             || config.token == address
             || config.nft == address
+            || (config.pricing == PricingMode::DecayAtRevealClose
+                && (config.start_price < config.reserve
+                    || config.start_price > config.collateral
+                    || config.decay_duration == 0))
             || (config.max_extensions > 0
                 && (config.extension_window == 0
                     || config.extension_seconds == 0
@@ -188,6 +253,8 @@ impl DutchAuction {
             winner: None,
             winning_bid: 0,
             winning_order: u32::MAX,
+            second_bid: 0,
+            clearing_price: 0,
             settled: false,
         };
         save_auction(&env, &auction);
@@ -273,9 +340,15 @@ impl DutchAuction {
         if amount > auction.winning_bid
             || (amount == auction.winning_bid && bid.order < auction.winning_order)
         {
+            // The displaced leader's bid becomes the second-highest.
+            if auction.winner.is_some() {
+                auction.second_bid = auction.winning_bid;
+            }
             auction.winner = Some(bidder.clone());
             auction.winning_bid = amount;
             auction.winning_order = bid.order;
+        } else if amount > auction.second_bid {
+            auction.second_bid = amount;
         }
         if auction.reveal_end - now <= auction.config.extension_window
             && auction.reveal_extensions < auction.config.max_extensions
@@ -300,6 +373,11 @@ impl DutchAuction {
             return Err(Error::WrongPhase);
         }
         auction.settled = true;
+        match clearing_price(&auction) {
+            Some(price) => auction.clearing_price = price,
+            // The highest bid did not reach the decay price: unsold.
+            None => auction.winner = None,
+        }
         save_auction(&env, &auction);
         let address = env.current_contract_address();
         let recipient = auction
@@ -310,7 +388,7 @@ impl DutchAuction {
             token::Client::new(&env, &auction.config.token).transfer(
                 &address,
                 &auction.config.seller,
-                &auction.winning_bid,
+                &auction.clearing_price,
             );
         }
         NftClient::new(&env, &auction.config.nft).transfer_from(
@@ -321,7 +399,7 @@ impl DutchAuction {
         );
         env.events().publish(
             (symbol_short!("settled"),),
-            (auction.winner, auction.winning_bid),
+            (auction.winner, auction.clearing_price),
         );
         Ok(())
     }
@@ -340,7 +418,7 @@ impl DutchAuction {
         let refund = if !bid.revealed {
             0
         } else if auction.winner == Some(bidder.clone()) {
-            auction.config.collateral - auction.winning_bid
+            auction.config.collateral - auction.clearing_price
         } else {
             auction.config.collateral
         };

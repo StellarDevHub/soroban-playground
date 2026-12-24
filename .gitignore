@@ -158,3 +158,4 @@ test-results/
 # Cargo incremental build artifacts
 **/incremental/
 **/.cargo-lock
+secrets/
