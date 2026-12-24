@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #![cfg(test)]
+extern crate std;
 
 use super::*;
 use soroban_sdk::{
@@ -1109,4 +1110,151 @@ fn test_gap_seller_can_buy_own_listing() {
 
     let nft_client = TokenClient::new(&s.env, &s.nft_contract);
     assert_eq!(nft_client.balance(&seller), 1);
+}
+
+// ── CONTRACT-221: royalty enforcement, fee floor, wash-trade flag ──────────
+
+fn sale_events(s: &TestSetup) -> std::vec::Vec<(Address, Address, i128, i128, i128, bool)> {
+    use soroban_sdk::{symbol_short, testutils::Events as _, FromVal, Symbol};
+    let mut out = std::vec::Vec::new();
+    for (_, topics, data) in s.env.events().all().iter() {
+        if topics.len() == 2
+            && Symbol::from_val(&s.env, &topics.get(0).unwrap()) == symbol_short!("sale")
+        {
+            out.push(<(Address, Address, i128, i128, i128, bool)>::from_val(
+                &s.env, &data,
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn test_registered_collection_royalty_overrides_seller_input() {
+    let s = setup();
+    let creator = Address::generate(&s.env);
+    s.client
+        .set_collection_royalty(&s.admin, &s.nft_contract, &creator, &50u32); // 5%
+    let seller = Address::generate(&s.env);
+    let buyer = Address::generate(&s.env);
+    // The seller tries to list with no royalty to themselves.
+    s.nft_sac.mint(&seller, &1);
+    let id = s.client.list_nft(
+        &seller,
+        &s.nft_contract,
+        &1_000_000,
+        &false,
+        &3600,
+        &seller,
+        &0u32,
+    );
+    s.payment_sac.mint(&buyer, &1_000_000);
+    s.client
+        .buy_or_bid(&buyer, &id, &s.payment_token, &1_000_000);
+    let pay = TokenClient::new(&s.env, &s.payment_token);
+    assert_eq!(pay.balance(&creator), 50_000, "creator royalty enforced");
+    assert_eq!(pay.balance(&seller), 1_000_000 - 25_000 - 50_000);
+}
+
+#[test]
+fn test_off_path_transfer_of_listed_nft_fails() {
+    let s = setup();
+    let seller = Address::generate(&s.env);
+    let accomplice = Address::generate(&s.env);
+    create_fixed_listing(&s, &seller, 1_000, 3600);
+    // The listed NFT is in marketplace custody: the seller cannot move it
+    // outside the settlement path.
+    let nft = TokenClient::new(&s.env, &s.nft_contract);
+    assert_eq!(nft.balance(&seller), 0);
+    assert!(nft.try_transfer(&seller, &accomplice, &1).is_err());
+    assert_eq!(nft.balance(&s.client.address), 1);
+}
+
+#[test]
+fn test_fee_floor_applies_to_cheap_sales() {
+    let s = setup();
+    s.client.set_fee_floor(&s.admin, &s.payment_token, &500);
+    let seller = Address::generate(&s.env);
+    let buyer = Address::generate(&s.env);
+    let id = create_fixed_listing(&s, &seller, 1_000, 3600);
+    assert_eq!(s.client.quote(&id, &s.payment_token, &1_000), (500, 0, 500));
+    s.payment_sac.mint(&buyer, &1_000);
+    s.client.buy_or_bid(&buyer, &id, &s.payment_token, &1_000);
+    assert_eq!(
+        TokenClient::new(&s.env, &s.payment_token).balance(&s.fee_recipient),
+        500
+    );
+}
+
+#[test]
+#[should_panic(expected = "Price below fee floor")]
+fn test_sale_below_fee_floor_is_rejected() {
+    let s = setup();
+    s.client.set_fee_floor(&s.admin, &s.payment_token, &2_000);
+    let seller = Address::generate(&s.env);
+    let buyer = Address::generate(&s.env);
+    let id = create_fixed_listing(&s, &seller, 1_000, 3600);
+    s.payment_sac.mint(&buyer, &1_000);
+    s.client.buy_or_bid(&buyer, &id, &s.payment_token, &1_000);
+}
+
+#[test]
+#[should_panic(expected = "Not the admin")]
+fn test_only_admin_sets_fee_floor() {
+    let s = setup();
+    let stranger = Address::generate(&s.env);
+    s.client.set_fee_floor(&stranger, &s.payment_token, &1);
+}
+
+#[test]
+fn test_wash_cycle_is_flagged_and_nets_negative_after_fees() {
+    let s = setup();
+    s.client.set_fee_floor(&s.admin, &s.payment_token, &300);
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let pay = TokenClient::new(&s.env, &s.payment_token);
+    s.payment_sac.mint(&a, &10_000);
+    s.payment_sac.mint(&b, &10_000);
+
+    // A -> B
+    let first = create_fixed_listing(&s, &a, 10_000, 3600);
+    s.client.buy_or_bid(&b, &first, &s.payment_token, &10_000);
+    assert!(!sale_events(&s).last().unwrap().5, "first sale is clean");
+
+    // B -> A: A sold this collection moments ago, so the volume is tainted.
+    let nft = TokenClient::new(&s.env, &s.nft_contract);
+    assert_eq!(nft.balance(&b), 1);
+    let second = s
+        .client
+        .list_nft(&b, &s.nft_contract, &10_000, &false, &3600, &b, &0u32);
+    s.client.buy_or_bid(&a, &second, &s.payment_token, &10_000);
+    assert!(sale_events(&s).last().unwrap().5, "round trip flagged");
+
+    // The pair ends where it started but poorer by two fees.
+    assert_eq!(nft.balance(&a), 1);
+    let cluster_loss = 20_000 - (pay.balance(&a) + pay.balance(&b));
+    assert_eq!(cluster_loss, 2 * 300);
+    assert!(cluster_loss > 0, "wash cycle must cost the traders");
+}
+
+#[test]
+#[should_panic(expected = "Bid below fee floor")]
+fn test_auction_bid_must_cover_fee_floor() {
+    let s = setup();
+    s.client.set_fee_floor(&s.admin, &s.payment_token, &1_000);
+    let seller = Address::generate(&s.env);
+    let bidder = Address::generate(&s.env);
+    s.nft_sac.mint(&seller, &1);
+    let royalty = Address::generate(&s.env);
+    let id = s.client.list_nft(
+        &seller,
+        &s.nft_contract,
+        &100,
+        &true,
+        &3600,
+        &royalty,
+        &0u32,
+    );
+    s.payment_sac.mint(&bidder, &500);
+    s.client.buy_or_bid(&bidder, &id, &s.payment_token, &500);
 }

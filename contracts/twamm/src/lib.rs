@@ -53,7 +53,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Vec,
 };
 
 // ─── Fixed-point helpers (18 decimal places) ────────────────────────────────
@@ -62,6 +62,33 @@ use soroban_sdk::{
 const SCALE: i128 = 1_000_000_000_000_000_000_i128; // 1e18
 /// Smallest supported TWAMM order lifetime.
 const MIN_ORDER_DURATION_LEDGERS: u32 = 10;
+
+// ─── Manipulation resistance ─────────────────────────────────────────────────
+//
+// Each virtual slice would otherwise execute at whatever the AMM spot price is
+// when the pool is next touched, so an attacker who pushes spot away and holds
+// it there makes long-horizon orders trade at a manipulated price.
+//
+// * A geometric-mean TWAP oracle accumulates log2(price) once per ledger,
+//   recording the price that held *before* the ledger's first interaction, so
+//   a spike placed and reversed inside one ledger never enters the average and
+//   a spike held for one ledger is weighted 1 / TWAP_WINDOW_LEDGERS.
+// * When spot deviates from the TWAP by more than DEVIATION_BAND_BPS, the
+//   slices of the side the deviation hurts are held back (deferred) instead of
+//   executing at the manipulated price. Deferred flow executes once spot is
+//   back inside the band.
+// * A swap that pushes spot further outside the band while orders are active
+//   pays an extra MANIPULATION_FEE_BPS, credited pro-rata to the active
+//   orders. Swaps that move spot back toward the TWAP pay nothing extra.
+
+/// Ledgers the TWAP oracle averages over.
+pub const TWAP_WINDOW_LEDGERS: u32 = 30;
+/// Observations kept in the oracle ring buffer.
+const MAX_OBSERVATIONS: u32 = 64;
+/// Spot/TWAP deviation, in basis points, treated as manipulation.
+pub const DEVIATION_BAND_BPS: i128 = 200;
+/// Extra fee, in basis points, on swaps that leave spot outside the band.
+pub const MANIPULATION_FEE_BPS: i128 = 100;
 
 /// Integer square root via Newton's method (returns floor(sqrt(n))).
 fn isqrt(n: i128) -> i128 {
@@ -96,23 +123,76 @@ fn fp_div(a: i128, b: i128) -> i128 {
 /// Fixed-point sqrt: returns sqrt(a) where a is in fixed-point (18 decimals).
 /// Result is also in fixed-point.
 fn fp_mul_checked(a: i128, b: i128) -> Result<i128, Error> {
-    Ok(a.checked_mul(b).ok_or(Error::Overflow)? / SCALE)
+    mul_div(a, b, SCALE)
 }
 
-/// Fixed-point divide that rejects zero denominators and intermediate overflow.
+/// Fixed-point divide that rejects zero denominators and overflowing results.
 fn fp_div_checked(a: i128, b: i128) -> Result<i128, Error> {
     if b == 0 {
         return Err(Error::Overflow);
     }
-    Ok(a.checked_mul(SCALE).ok_or(Error::Overflow)? / b)
+    mul_div(a, SCALE, b)
 }
 
-/// Fixed-point square root that rejects intermediate overflow.
+/// Fixed-point square root that rejects overflowing results.
 fn fp_sqrt_checked(a: i128) -> Result<i128, Error> {
     if a <= 0 {
         return Ok(0);
     }
-    Ok(isqrt(a.checked_mul(SCALE).ok_or(Error::Overflow)?))
+    match a.checked_mul(SCALE) {
+        Some(scaled) => Ok(isqrt(scaled)),
+        // sqrt(a * 1e18) = sqrt(a) * 1e9 when a * 1e18 does not fit.
+        None => isqrt(a).checked_mul(1_000_000_000).ok_or(Error::Overflow),
+    }
+}
+
+/// 128 × 128 → 256-bit unsigned multiply, as (high, low).
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    const MASK: u128 = u64::MAX as u128;
+    let (a1, a0) = (a >> 64, a & MASK);
+    let (b1, b0) = (b >> 64, b & MASK);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 64) + (p01 & MASK) + (p10 & MASK);
+    let lo = (p00 & MASK) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// (hi:lo) / d for a 256-bit dividend, or None if the quotient exceeds u128.
+fn div_u256_by_u128(hi: u128, lo: u128, d: u128) -> Option<u128> {
+    if hi >= d {
+        return None;
+    }
+    let mut rem = hi;
+    let mut quotient: u128 = 0;
+    for i in (0..128).rev() {
+        let carry = rem >> 127;
+        rem = (rem << 1) | ((lo >> i) & 1);
+        quotient <<= 1;
+        if carry == 1 || rem >= d {
+            rem = rem.wrapping_sub(d);
+            quotient |= 1;
+        }
+    }
+    Some(quotient)
+}
+
+/// a × b / d with a 256-bit intermediate, truncating toward zero. Errors only
+/// when d is zero or the result does not fit in i128.
+fn mul_div(a: i128, b: i128, d: i128) -> Result<i128, Error> {
+    if d == 0 {
+        return Err(Error::Overflow);
+    }
+    let negative = (a < 0) ^ (b < 0) ^ (d < 0);
+    let (hi, lo) = mul_u128_wide(a.unsigned_abs(), b.unsigned_abs());
+    let q = div_u256_by_u128(hi, lo, d.unsigned_abs()).ok_or(Error::Overflow)?;
+    if q > i128::MAX as u128 {
+        return Err(Error::Overflow);
+    }
+    Ok(if negative { -(q as i128) } else { q as i128 })
 }
 
 fn fp_sqrt(a: i128) -> i128 {
@@ -145,6 +225,63 @@ fn fp_exp_neg(x: i128) -> i128 {
     (SCALE - term1 + term2 - term3 + term4 - term5).clamp(0, SCALE)
 }
 
+/// Fixed-point log2: log2(x) for x > 0, both 18-decimal fixed-point.
+fn fp_log2(x: i128) -> Result<i128, Error> {
+    if x <= 0 {
+        return Err(Error::Overflow);
+    }
+    let mut result: i128 = 0;
+    let mut y = x;
+    while y >= 2 * SCALE {
+        y /= 2;
+        result += SCALE;
+    }
+    while y < SCALE {
+        y *= 2;
+        result -= SCALE;
+    }
+    // y is in [1, 2): extract fractional bits by repeated squaring.
+    let mut bit = SCALE / 2;
+    for _ in 0..48 {
+        y = y * y / SCALE;
+        if y >= 2 * SCALE {
+            y /= 2;
+            result += bit;
+        }
+        bit /= 2;
+    }
+    Ok(result)
+}
+
+/// Fixed-point 2^z, 18-decimal fixed-point in and out.
+fn fp_exp2(z: i128) -> Result<i128, Error> {
+    let int = z.div_euclid(SCALE);
+    let mut frac = z.rem_euclid(SCALE);
+
+    // 2^frac = product of 2^(2^-i) over the set bits of frac.
+    let mut result = SCALE;
+    let mut root = 2 * SCALE;
+    for _ in 0..48 {
+        root = fp_sqrt(root);
+        frac *= 2;
+        if frac >= SCALE {
+            frac -= SCALE;
+            result = fp_mul_checked(result, root)?;
+        }
+    }
+
+    if int >= 0 {
+        if int > 100 {
+            return Err(Error::Overflow);
+        }
+        result.checked_mul(1i128 << int).ok_or(Error::Overflow)
+    } else if int < -100 {
+        Ok(0)
+    } else {
+        Ok(result >> (-int))
+    }
+}
+
 // ─── Storage key types ───────────────────────────────────────────────────────
 
 #[contracttype]
@@ -155,6 +292,31 @@ pub enum DataKey {
     OrderSeq,
     Order(u64),
     Paused,
+    /// TWAP oracle ring buffer (`Vec<Observation>`, oldest first).
+    Observations,
+    /// Virtual-order flow held back while spot was outside the band, as
+    /// fixed-point `(token A, token B)`.
+    Deferred,
+    /// Manipulation-fee credit owed to an order, as raw `(token A, token B)`.
+    Rebate(u64),
+}
+
+/// One TWAP oracle observation: cumulative log2(spot) × ledgers up to `ledger`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observation {
+    pub ledger: u32,
+    pub cum_log2_price: i128,
+}
+
+/// Where spot sits relative to the TWAP band.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Deviation {
+    Within,
+    /// Spot is below the band: token A is artificially cheap.
+    Below,
+    /// Spot is above the band: token A is artificially expensive.
+    Above,
 }
 
 // ─── Shared types ────────────────────────────────────────────────────────────
@@ -282,10 +444,55 @@ impl TwammContract {
         if current_ledger <= pool.last_updated_ledger {
             return Ok(());
         }
+
+        // Record the price that held since the last touch before anything
+        // in this ledger can move it.
+        Self::record_observation(env, pool)?;
+
         let delta = (current_ledger - pool.last_updated_ledger) as i128;
+        let (mut deferred_a, mut deferred_b) = Self::load_deferred(env);
 
         // If no virtual orders are active, nothing to do except advance the clock.
-        if pool.agg_rate_a == 0 && pool.agg_rate_b == 0 {
+        if pool.agg_rate_a == 0 && pool.agg_rate_b == 0 && deferred_a == 0 && deferred_b == 0 {
+            pool.last_updated_ledger = current_ledger;
+            return Ok(());
+        }
+
+        // Flow accumulated over the elapsed ledgers (fixed-point tokens).
+        let mut sold_a = pool.agg_rate_a.checked_mul(delta).ok_or(Error::Overflow)?;
+        let mut sold_b = pool.agg_rate_b.checked_mul(delta).ok_or(Error::Overflow)?;
+
+        // Hold back the side a manipulated spot price would hurt; release
+        // deferred flow once spot is back inside the band.
+        match Self::deviation(env, pool)? {
+            Deviation::Below => {
+                deferred_a = deferred_a.checked_add(sold_a).ok_or(Error::Overflow)?;
+                sold_a = 0;
+                sold_b = sold_b.checked_add(deferred_b).ok_or(Error::Overflow)?;
+                deferred_b = 0;
+            }
+            Deviation::Above => {
+                deferred_b = deferred_b.checked_add(sold_b).ok_or(Error::Overflow)?;
+                sold_b = 0;
+                sold_a = sold_a.checked_add(deferred_a).ok_or(Error::Overflow)?;
+                deferred_a = 0;
+            }
+            Deviation::Within => {
+                sold_a = sold_a.checked_add(deferred_a).ok_or(Error::Overflow)?;
+                sold_b = sold_b.checked_add(deferred_b).ok_or(Error::Overflow)?;
+                deferred_a = 0;
+                deferred_b = 0;
+            }
+        }
+        Self::save_deferred(env, deferred_a, deferred_b);
+        if deferred_a > 0 || deferred_b > 0 {
+            env.events().publish(
+                (symbol_short!("defer"), symbol_short!("twamm")),
+                (deferred_a / SCALE, deferred_b / SCALE),
+            );
+        }
+
+        if sold_a == 0 && sold_b == 0 {
             pool.last_updated_ledger = current_ledger;
             return Ok(());
         }
@@ -296,14 +503,13 @@ impl TwammContract {
 
         let k = fp_mul_checked(x, y)?; // invariant in fp²
 
-        // Aggregate sell rates (already fixed-point per ledger).
-        let a = pool.agg_rate_a; // rate A→B
-        let b = pool.agg_rate_b; // rate B→A
+        // Effective sell rates over the interval (fixed-point per ledger).
+        let a = sold_a / delta; // rate A→B
+        let b = sold_b / delta; // rate B→A
 
-        let (new_x_fp, new_y_fp) = if b == 0 {
-            // Only A→B orders: simple one-sided linear approximation.
-            // sell_amount = a * delta (fixed-point tokens A)
-            let sold = a.checked_mul(delta).ok_or(Error::Overflow)?;
+        let (new_x_fp, new_y_fp) = if sold_b == 0 || b == 0 {
+            // Only A→B flow: simple one-sided linear approximation.
+            let sold = sold_a;
             // dx = sold, dy = -k/x' + k/x (constant product)
             let new_x = x.checked_add(sold).ok_or(Error::Overflow)?;
             if new_x <= 0 {
@@ -312,9 +518,9 @@ impl TwammContract {
                 let new_y = fp_div_checked(k, new_x)?;
                 (new_x, new_y)
             }
-        } else if a == 0 {
-            // Only B→A orders.
-            let sold = b.checked_mul(delta).ok_or(Error::Overflow)?;
+        } else if sold_a == 0 || a == 0 {
+            // Only B→A flow.
+            let sold = sold_b;
             let new_y = y.checked_add(sold).ok_or(Error::Overflow)?;
             if new_y <= 0 {
                 (x, y)
@@ -384,6 +590,175 @@ impl TwammContract {
         pool.reserve_b = (new_y_fp / SCALE).max(1);
         pool.last_updated_ledger = current_ledger;
         Ok(())
+    }
+
+    /// log2 of the spot price of A in B (fixed-point).
+    fn spot_log2(pool: &PoolState) -> Result<i128, Error> {
+        fp_log2(fp_div_checked(pool.reserve_b, pool.reserve_a)?)
+    }
+
+    fn load_observations(env: &Env) -> Vec<Observation> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Observations)
+            .unwrap_or(Vec::new(env))
+    }
+
+    /// Append an oracle observation for the current ledger, weighting the
+    /// price that held since the previous observation by the ledgers elapsed.
+    fn record_observation(env: &Env, pool: &PoolState) -> Result<(), Error> {
+        let now = env.ledger().sequence();
+        let mut observations = Self::load_observations(env);
+        let next = match observations.last() {
+            None => Observation { ledger: now, cum_log2_price: 0 },
+            Some(last) if now > last.ledger => {
+                let elapsed = (now - last.ledger) as i128;
+                let weighted = Self::spot_log2(pool)?
+                    .checked_mul(elapsed)
+                    .ok_or(Error::Overflow)?;
+                Observation {
+                    ledger: now,
+                    cum_log2_price: last.cum_log2_price.checked_add(weighted).ok_or(Error::Overflow)?,
+                }
+            }
+            Some(_) => return Ok(()),
+        };
+        observations.push_back(next);
+        while observations.len() > MAX_OBSERVATIONS {
+            observations.pop_front();
+        }
+        env.storage().persistent().set(&DataKey::Observations, &observations);
+        Ok(())
+    }
+
+    /// Geometric-mean TWAP over (up to) the last TWAP_WINDOW_LEDGERS ledgers,
+    /// as log2(price). None until the oracle has history.
+    fn twap_log2(env: &Env) -> Result<Option<i128>, Error> {
+        let observations = Self::load_observations(env);
+        let newest = match observations.last() {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+        let target = newest.ledger.saturating_sub(TWAP_WINDOW_LEDGERS);
+
+        // Latest observation at or before the window start, else the oldest.
+        let mut base = observations.get(0).ok_or(Error::Overflow)?;
+        for o in observations.iter() {
+            if o.ledger <= target {
+                base = o;
+            } else {
+                break;
+            }
+        }
+        if newest.ledger <= base.ledger {
+            return Ok(None);
+        }
+        let span = (newest.ledger - base.ledger) as i128;
+        Ok(Some((newest.cum_log2_price - base.cum_log2_price) / span))
+    }
+
+    /// Classify spot against the TWAP band.
+    fn deviation(env: &Env, pool: &PoolState) -> Result<Deviation, Error> {
+        let twap = match Self::twap_log2(env)? {
+            Some(t) => t,
+            None => return Ok(Deviation::Within),
+        };
+        let band = fp_log2(SCALE + SCALE / 10_000 * DEVIATION_BAND_BPS)?;
+        let spot = Self::spot_log2(pool)?;
+        Ok(if spot < twap - band {
+            Deviation::Below
+        } else if spot > twap + band {
+            Deviation::Above
+        } else {
+            Deviation::Within
+        })
+    }
+
+    /// True when `after` sits outside the TWAP band and further from the TWAP
+    /// than `before`. Swaps that move spot back toward the TWAP (arbitrage)
+    /// never qualify.
+    fn worsens_deviation(env: &Env, before: &PoolState, after: &PoolState) -> Result<bool, Error> {
+        let twap = match Self::twap_log2(env)? {
+            Some(t) => t,
+            None => return Ok(false),
+        };
+        let band = fp_log2(SCALE + SCALE / 10_000 * DEVIATION_BAND_BPS)?;
+        let dev_before = (Self::spot_log2(before)? - twap).abs();
+        let dev_after = (Self::spot_log2(after)? - twap).abs();
+        Ok(dev_after > band && dev_after > dev_before)
+    }
+
+    fn load_deferred(env: &Env) -> (i128, i128) {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Deferred)
+            .unwrap_or((0, 0))
+    }
+
+    fn save_deferred(env: &Env, deferred_a: i128, deferred_b: i128) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::Deferred, &(deferred_a, deferred_b));
+    }
+
+    /// Constant-product output for `amount_in` (after fees).
+    fn quote(pool: &PoolState, sell_a: bool, amount_in: i128) -> i128 {
+        if sell_a {
+            pool.reserve_b * amount_in / (pool.reserve_a + amount_in)
+        } else {
+            pool.reserve_a * amount_in / (pool.reserve_b + amount_in)
+        }
+    }
+
+    /// Credit `amount` of the swap's input token pro-rata (by sell rate) to
+    /// every active order. Returns the undistributed remainder.
+    fn credit_rebates(env: &Env, token_a: bool, amount: i128) -> Result<i128, Error> {
+        let seq: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OrderSeq)
+            .unwrap_or(0u64);
+        let now = env.ledger().sequence();
+        let is_active = |o: &TwammOrder| o.status == OrderStatus::Active && o.end_ledger > now;
+
+        let mut total_rate: i128 = 0;
+        for i in 1..=seq {
+            if let Some(order) = env.storage().persistent().get::<DataKey, TwammOrder>(&DataKey::Order(i)) {
+                if is_active(&order) {
+                    total_rate = total_rate.checked_add(order.rate_per_ledger).ok_or(Error::Overflow)?;
+                }
+            }
+        }
+        if total_rate == 0 {
+            return Ok(amount);
+        }
+
+        let mut distributed: i128 = 0;
+        for i in 1..=seq {
+            if let Some(order) = env.storage().persistent().get::<DataKey, TwammOrder>(&DataKey::Order(i)) {
+                if !is_active(&order) {
+                    continue;
+                }
+                let share = amount
+                    .checked_mul(order.rate_per_ledger)
+                    .ok_or(Error::Overflow)?
+                    / total_rate;
+                if share == 0 {
+                    continue;
+                }
+                let key = DataKey::Rebate(i);
+                let (mut ra, mut rb): (i128, i128) =
+                    env.storage().persistent().get(&key).unwrap_or((0, 0));
+                if token_a {
+                    ra += share;
+                } else {
+                    rb += share;
+                }
+                env.storage().persistent().set(&key, &(ra, rb));
+                distributed += share;
+            }
+        }
+        Ok(amount - distributed)
     }
 
     /// Recompute aggregate rates by scanning all active orders.
@@ -463,6 +838,7 @@ impl TwammContract {
             paused: false,
         };
         Self::save_pool(&env, &pool);
+        Self::record_observation(&env, &pool)?;
 
         env.events().publish(
             (symbol_short!("init"), symbol_short!("twamm")),
@@ -499,15 +875,33 @@ impl TwammContract {
 
         // Deduct fee.
         let fee = amount_in * pool.fee_bps as i128 / 10_000;
-        let effective_in = amount_in - fee;
+        let mut effective_in = amount_in - fee;
 
-        let amount_out = if sell_a {
-            // A→B: dy = y * dx / (x + dx)
-            pool.reserve_b * effective_in / (pool.reserve_a + effective_in)
-        } else {
-            // B→A: dx = x * dy / (y + dy)
-            pool.reserve_a * effective_in / (pool.reserve_b + effective_in)
-        };
+        // A→B: dy = y * dx / (x + dx); B→A: dx = x * dy / (y + dy)
+        let mut amount_out = Self::quote(&pool, sell_a, effective_in);
+
+        // A swap that would push spot further outside the TWAP band while
+        // long-horizon orders are active pays a manipulation fee, credited to
+        // those orders.
+        let mut manipulation_fee: i128 = 0;
+        if pool.agg_rate_a > 0 || pool.agg_rate_b > 0 {
+            let mut after = pool.clone();
+            if sell_a {
+                after.reserve_a += effective_in;
+                after.reserve_b -= amount_out;
+            } else {
+                after.reserve_b += effective_in;
+                after.reserve_a -= amount_out;
+            }
+            if after.reserve_a > 0
+                && after.reserve_b > 0
+                && Self::worsens_deviation(&env, &pool, &after)?
+            {
+                manipulation_fee = amount_in * MANIPULATION_FEE_BPS / 10_000;
+                effective_in -= manipulation_fee;
+                amount_out = Self::quote(&pool, sell_a, effective_in);
+            }
+        }
 
         if amount_out < min_out {
             return Err(Error::InsufficientLiquidity);
@@ -523,6 +917,20 @@ impl TwammContract {
 
         if pool.reserve_a <= 0 || pool.reserve_b <= 0 {
             return Err(Error::InsufficientLiquidity);
+        }
+
+        if manipulation_fee > 0 {
+            // Any rounding remainder stays in the pool.
+            let remainder = Self::credit_rebates(&env, sell_a, manipulation_fee)?;
+            if sell_a {
+                pool.reserve_a += remainder;
+            } else {
+                pool.reserve_b += remainder;
+            }
+            env.events().publish(
+                (symbol_short!("manip"), symbol_short!("twamm")),
+                (caller.clone(), sell_a, manipulation_fee),
+            );
         }
 
         Self::save_pool(&env, &pool);
@@ -734,8 +1142,10 @@ impl TwammContract {
 
         if settled > 0 {
             Self::recompute_rates(&env, &mut pool)?;
-            Self::save_pool(&env, &pool);
         }
+        // Always persist the settlement above, so reserves stay in step with
+        // the oracle observations and deferred flow it recorded.
+        Self::save_pool(&env, &pool);
 
         Ok(settled)
     }
@@ -764,6 +1174,30 @@ impl TwammContract {
     pub fn spot_price(env: Env) -> Result<i128, Error> {
         let pool = Self::load_pool(&env)?;
         Ok(fp_div(pool.reserve_b, pool.reserve_a))
+    }
+
+    /// Geometric-mean TWAP of A in terms of B (fixed-point) from the recorded
+    /// observations; falls back to spot until the oracle has history.
+    pub fn twap_price(env: Env) -> Result<i128, Error> {
+        let pool = Self::load_pool(&env)?;
+        match Self::twap_log2(&env)? {
+            Some(log2_price) => fp_exp2(log2_price),
+            None => Ok(fp_div(pool.reserve_b, pool.reserve_a)),
+        }
+    }
+
+    /// Virtual-order flow currently held back, as raw `(token A, token B)`.
+    pub fn deferred_flow(env: Env) -> (i128, i128) {
+        let (a, b) = Self::load_deferred(&env);
+        (a / SCALE, b / SCALE)
+    }
+
+    /// Manipulation-fee credit owed to an order, as raw `(token A, token B)`.
+    pub fn order_rebate(env: Env, order_id: u64) -> (i128, i128) {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Rebate(order_id))
+            .unwrap_or((0, 0))
     }
 
     // ── Admin functions ───────────────────────────────────────────────────────
@@ -806,9 +1240,12 @@ impl TwammContract {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod test_manipulation;
+
+#[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Ledger, Env};
+    use soroban_sdk::{testutils::{Address as _, Ledger}, Env};
 
     fn setup() -> (Env, Address, Address) {
         let env = Env::default();
@@ -823,9 +1260,8 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000, &2_000_000, &30)
-            .unwrap();
-        let pool = client.get_pool().unwrap();
+            .initialize(&admin, &1_000_000, &2_000_000, &30);
+        let pool = client.get_pool();
         assert_eq!(pool.reserve_a, 1_000_000);
         assert_eq!(pool.reserve_b, 2_000_000);
         assert_eq!(pool.fee_bps, 30);
@@ -836,10 +1272,9 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000, &2_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000, &2_000_000, &30);
         assert_eq!(
-            client.initialize(&admin, &1_000_000, &2_000_000, &30),
+            client.try_initialize(&admin, &1_000_000, &2_000_000, &30),
             Err(Ok(Error::AlreadyInitialized))
         );
     }
@@ -849,12 +1284,11 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000, &1_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000, &1_000_000, &30);
         let trader = Address::generate(&env);
-        let out = client.swap(&trader, &true, &10_000, &0).unwrap();
+        let out = client.swap(&trader, &true, &10_000, &0);
         assert!(out > 0 && out < 10_000);
-        let pool = client.get_pool().unwrap();
+        let pool = client.get_pool();
         // Pool reserve A increased, B decreased.
         assert!(pool.reserve_a > 1_000_000);
         assert!(pool.reserve_b < 1_000_000);
@@ -865,11 +1299,10 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         assert_eq!(
-            client.submit_order(&trader, &true, &100_000, &(MIN_ORDER_DURATION_LEDGERS - 1)),
+            client.try_submit_order(&trader, &true, &100_000, &(MIN_ORDER_DURATION_LEDGERS - 1)),
             Err(Ok(Error::InvalidDuration))
         );
     }
@@ -879,12 +1312,11 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
-        let id = client.submit_order(&trader, &true, &100_000, &100).unwrap();
+        let id = client.submit_order(&trader, &true, &100_000, &100);
         assert_eq!(id, 1);
-        let order = client.get_order(&id).unwrap();
+        let order = client.get_order(&id);
         assert_eq!(order.owner, trader);
         assert_eq!(order.rate_per_ledger, fp_div_checked(100_000, 100).unwrap());
         assert_eq!(order.status, OrderStatus::Active);
@@ -895,12 +1327,11 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         // The scaled numerator cannot fit in i128 and must fail instead of wrapping.
         assert_eq!(
-            client.submit_order(&trader, &true, &i128::MAX, &MIN_ORDER_DURATION_LEDGERS),
+            client.try_submit_order(&trader, &true, &i128::MAX, &MIN_ORDER_DURATION_LEDGERS),
             Err(Ok(Error::Overflow))
         );
     }
@@ -910,18 +1341,16 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         let amount = i128::MAX / SCALE;
 
         for _ in 0..10 {
             client
-                .submit_order(&trader, &true, &amount, &MIN_ORDER_DURATION_LEDGERS)
-                .unwrap();
+                .submit_order(&trader, &true, &amount, &MIN_ORDER_DURATION_LEDGERS);
         }
         assert_eq!(
-            client.submit_order(&trader, &true, &amount, &MIN_ORDER_DURATION_LEDGERS),
+            client.try_submit_order(&trader, &true, &amount, &MIN_ORDER_DURATION_LEDGERS),
             Err(Ok(Error::Overflow))
         );
     }
@@ -931,22 +1360,20 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
 
         for _ in 0..4 {
-            client.submit_order(&trader, &true, &100_000, &100).unwrap();
+            client.submit_order(&trader, &true, &100_000, &100);
             client
-                .submit_order(&trader, &false, &100_000, &100)
-                .unwrap();
+                .submit_order(&trader, &false, &100_000, &100);
         }
 
         env.ledger().with_mut(|ledger| ledger.sequence_number += 50);
         // A spot swap forces lazy settlement of the accumulated virtual orders.
-        client.swap(&trader, &true, &1_000, &0).unwrap();
+        client.swap(&trader, &true, &1_000, &0);
 
-        let price = client.spot_price().unwrap();
+        let price = client.spot_price();
         let one_percent = SCALE / 100;
         assert!(
             (price - SCALE).abs() <= one_percent,
@@ -960,20 +1387,19 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         // Submit order for 100 ledgers
-        let id = client.submit_order(&trader, &true, &100_000, &100).unwrap();
+        let id = client.submit_order(&trader, &true, &100_000, &100);
 
         // Advance 50 ledgers (halfway)
         env.ledger().with_mut(|li| li.sequence_number += 50);
 
-        let refund = client.cancel_order(&trader, &id).unwrap();
+        let refund = client.cancel_order(&trader, &id);
         // ~50% of 100_000 should be refunded (allow rounding)
         assert!(refund >= 49_000 && refund <= 51_000, "refund={}", refund);
 
-        let order = client.get_order(&id).unwrap();
+        let order = client.get_order(&id);
         assert_eq!(order.status, OrderStatus::Cancelled);
     }
 
@@ -982,15 +1408,14 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
-        let id = client.submit_order(&trader, &true, &100_000, &10).unwrap();
+        let id = client.submit_order(&trader, &true, &100_000, &10);
         // Advance past expiry
         env.ledger().with_mut(|li| li.sequence_number += 20);
-        client.settle_expired().unwrap();
+        client.settle_expired();
         assert_eq!(
-            client.cancel_order(&trader, &id),
+            client.try_cancel_order(&trader, &id),
             Err(Ok(Error::OrderNotActive))
         );
     }
@@ -1000,12 +1425,11 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000, &1_000_000, &30)
-            .unwrap();
-        client.set_paused(&admin, &true).unwrap();
+            .initialize(&admin, &1_000_000, &1_000_000, &30);
+        client.set_paused(&admin, &true);
         let trader = Address::generate(&env);
         assert_eq!(
-            client.swap(&trader, &true, &1000, &0),
+            client.try_swap(&trader, &true, &1000, &0),
             Err(Ok(Error::Paused))
         );
     }
@@ -1015,14 +1439,13 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
-        client.submit_order(&trader, &true, &100_000, &10).unwrap();
-        client.submit_order(&trader, &false, &50_000, &10).unwrap();
+        client.submit_order(&trader, &true, &100_000, &10);
+        client.submit_order(&trader, &false, &50_000, &10);
         // Advance past both orders
         env.ledger().with_mut(|li| li.sequence_number += 10);
-        let settled = client.settle_expired().unwrap();
+        let settled = client.settle_expired();
         assert_eq!(settled, 2);
     }
 
@@ -1031,22 +1454,20 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         // Submit A→B TWAMM order (only one direction, simple linear path)
         client
-            .submit_order(&trader, &true, &10_000_000, &100)
-            .unwrap();
+            .submit_order(&trader, &true, &10_000_000, &100);
 
-        let pool_before = client.get_pool().unwrap();
+        let pool_before = client.get_pool();
         // Advance 10 ledgers
         env.ledger().with_mut(|li| li.sequence_number += 10);
 
         // Trigger lazy evaluation via a swap
-        client.swap(&trader, &false, &100, &0).unwrap();
+        client.swap(&trader, &false, &100, &0);
 
-        let pool_after = client.get_pool().unwrap();
+        let pool_after = client.get_pool();
         // A reserves should have increased (virtual A→B orders pushed A in)
         assert!(pool_after.reserve_a > pool_before.reserve_a);
     }
@@ -1056,10 +1477,9 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000, &2_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000, &2_000_000, &30);
         // price of A in B = reserve_b / reserve_a = 2.0 (in fp)
-        let price = client.spot_price().unwrap();
+        let price = client.spot_price();
         assert_eq!(price, 2 * SCALE);
     }
 
@@ -1068,11 +1488,10 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         assert_eq!(client.order_count(), 0);
         let trader = Address::generate(&env);
-        client.submit_order(&trader, &true, &1_000, &10).unwrap();
+        client.submit_order(&trader, &true, &1_000, &10);
         assert_eq!(client.order_count(), 1);
     }
 
@@ -1081,13 +1500,12 @@ mod test {
         let (env, admin, contract_id) = setup();
         let client = TwammContractClient::new(&env, &contract_id);
         client
-            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30)
-            .unwrap();
+            .initialize(&admin, &1_000_000_000, &1_000_000_000, &30);
         let trader = Address::generate(&env);
         let attacker = Address::generate(&env);
-        let id = client.submit_order(&trader, &true, &1_000, &10).unwrap();
+        let id = client.submit_order(&trader, &true, &1_000, &10);
         assert_eq!(
-            client.cancel_order(&attacker, &id),
+            client.try_cancel_order(&attacker, &id),
             Err(Ok(Error::Unauthorized))
         );
     }

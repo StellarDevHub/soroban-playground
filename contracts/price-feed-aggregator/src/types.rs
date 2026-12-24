@@ -46,6 +46,22 @@ pub struct AggregatedPrice {
     pub timestamp: u64,
 }
 
+/// Aggregated price result with dispersion statistics (IQR & MAD).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregatedPriceWithStats {
+    /// Reputation-weighted median price after MAD outlier rejection
+    pub price: i128,
+    /// Interquartile range (Q75 - Q25) of filtered reports
+    pub iqr: i128,
+    /// Median absolute deviation (MAD) of raw fresh reports
+    pub mad: i128,
+    /// Number of non-outlier sources that contributed
+    pub num_sources: u32,
+    /// Oldest valid candidate round timestamp (conservative freshness)
+    pub timestamp: u64,
+}
+
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -69,11 +85,16 @@ pub enum InstanceKey {
     /// Asset symbol this feed tracks (e.g. "XLM/USD")
     Asset,
     PriceBounds,
+    /// MAD k-sigma multiplier scaled by 10_000 (default 30_000 = 3.0 sigma)
+    MadKBps,
+    /// Minimum quorum of fresh non-outlier reporters (default 3)
+    MinQuorum,
 }
 
 #[contracttype]
 pub enum DataKey {
     Source(u32),
+    Reputation(u32),
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────

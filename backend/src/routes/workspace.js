@@ -332,12 +332,12 @@ router.get(
   requireTenantContext(),
   requireAuth,
   asyncHandler(async (req, res) => {
-    const updates = await getYjsUpdatesSince(
+    const result = await getYjsUpdatesSince(
       req.params.projectId,
       req.params.documentId,
       req.query.since
     );
-    res.json({ success: true, data: { updates } });
+    res.json({ success: true, data: result });
   })
 );
 

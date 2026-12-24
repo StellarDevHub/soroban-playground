@@ -1,6 +1,6 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Vec};
 
-use crate::types::{Error, VestingSchedule};
+use crate::types::{Error, TimeSample, VestingSchedule};
 
 #[contracttype]
 #[derive(Clone)]
@@ -8,6 +8,38 @@ pub enum DataKey {
     Admin,
     Count,
     Schedule(u32),
+    /// Recent (sequence, timestamp) samples, one per ledger (#2315).
+    TimeSamples,
+}
+
+/// Number of recent ledger samples kept for the median time bound.
+pub const TIME_SAMPLE_WINDOW: u32 = 5;
+
+pub fn get_time_samples(env: &Env) -> Vec<TimeSample> {
+    env.storage()
+        .instance()
+        .get(&DataKey::TimeSamples)
+        .unwrap_or(Vec::new(env))
+}
+
+/// Record the current ledger's (sequence, timestamp), at most once per
+/// ledger, keeping the most recent `TIME_SAMPLE_WINDOW` samples.
+pub fn record_time_sample(env: &Env) {
+    let sequence = env.ledger().sequence();
+    let mut samples = get_time_samples(env);
+    if let Some(last) = samples.last() {
+        if last.sequence >= sequence {
+            return;
+        }
+    }
+    samples.push_back(TimeSample {
+        sequence,
+        timestamp: env.ledger().timestamp(),
+    });
+    while samples.len() > TIME_SAMPLE_WINDOW {
+        samples.pop_front();
+    }
+    env.storage().instance().set(&DataKey::TimeSamples, &samples);
 }
 
 pub fn is_initialized(env: &Env) -> bool {

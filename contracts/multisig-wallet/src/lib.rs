@@ -30,15 +30,19 @@ mod storage;
 mod test;
 mod types;
 
-use soroban_sdk::{contract, contractimpl, symbol_short, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contractimpl, symbol_short, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec,
+};
 
 use crate::storage::{
-    get_max_delay, get_min_delay, get_owner_at, get_owner_count, get_owner_nonce, get_owner_pubkey,
-    get_owner_weight, get_threshold, get_tx, get_tx_count, has_owner, is_confirmed, is_initialized,
-    record_confirmation, remove_confirmation, remove_is_owner, remove_owner_at, remove_owner_nonce,
-    remove_owner_pubkey, remove_owner_weight, set_initialized, set_is_owner, set_max_delay,
+    consume_nonce, get_legacy_sig_cutover, get_max_delay, get_min_delay, get_owner_at,
+    get_owner_count, get_owner_nonce, get_owner_pubkey, get_owner_weight, get_threshold, get_tx,
+    get_tx_count, get_tx_nonce, get_wallet_nonce, has_owner, is_confirmed, is_initialized,
+    is_nonce_consumed, next_wallet_nonce, record_confirmation, remove_confirmation,
+    remove_is_owner, remove_owner_at, remove_owner_nonce, remove_owner_pubkey,
+    remove_owner_weight, set_initialized, set_is_owner, set_legacy_sig_cutover, set_max_delay,
     set_min_delay, set_owner_at, set_owner_count, set_owner_nonce, set_owner_pubkey,
-    set_owner_weight, set_threshold, set_tx, set_tx_count,
+    set_owner_weight, set_threshold, set_tx, set_tx_count, set_tx_nonce,
 };
 use crate::types::{Error, Transaction, TxStatus};
 
@@ -313,6 +317,8 @@ impl MultisigWallet {
         };
         set_tx(&env, &tx);
         set_tx_count(&env, id + 1);
+        // Bind the transaction to a fresh per-wallet nonce (#2313).
+        set_tx_nonce(&env, id, next_wallet_nonce(&env));
 
         env.events()
             .publish((symbol_short!("Submit"),), (id, proposer));
@@ -404,9 +410,14 @@ impl MultisigWallet {
         if env.ledger().timestamp() < tx.execute_after {
             return Err(Error::DelayNotElapsed);
         }
+        let nonce = get_tx_nonce(&env, tx_id);
+        if is_nonce_consumed(&env, nonce) {
+            return Err(Error::NonceAlreadyConsumed);
+        }
 
         tx.status = TxStatus::Executed;
         set_tx(&env, &tx);
+        consume_nonce(&env, nonce);
 
         env.events()
             .publish((symbol_short!("Execute"),), (tx_id, caller));
@@ -441,11 +452,16 @@ impl MultisigWallet {
     /// Confirm a pending transaction with an off-chain ed25519 signature
     /// instead of an on-chain authorization.
     ///
-    /// The owner signs `b"MSIG1" || pubkey || tx_id_be || nonce_be` with the
-    /// key registered via [`Self::set_owner_pubkey`]. Anyone (typically an
-    /// aggregator) can submit collected signatures; each consumes the
-    /// owner's current nonce, so a captured signature can never be replayed.
-    /// Weight accounting matches [`Self::confirm_transaction`].
+    /// The owner signs the 32-byte domain-separated digest returned by
+    /// [`Self::signature_digest`] (format v2, #2313) with the key registered
+    /// via [`Self::set_owner_pubkey`]. The digest binds the network, this
+    /// wallet's contract address, the digest version, the transaction's full
+    /// contents and wallet nonce, and the owner's nonce, so a signature
+    /// collected for one wallet, network or clone instance never validates on
+    /// another. Anyone (typically an aggregator) can submit collected
+    /// signatures; each consumes the owner's current nonce, so a captured
+    /// signature can never be replayed. Weight accounting matches
+    /// [`Self::confirm_transaction`].
     ///
     /// Like `require_auth`, an invalid signature traps rather than returning
     /// an error.
@@ -456,20 +472,29 @@ impl MultisigWallet {
         nonce: u64,
         signature: BytesN<64>,
     ) -> Result<(), Error> {
-        ensure_initialized(&env)?;
-        require_owner(&env, &owner)?;
+        let (tx, pubkey) = check_signature_confirmation(&env, &owner, tx_id, nonce)?;
+        let digest = signature_digest_v2(&env, &tx, &pubkey, nonce);
+        env.crypto().ed25519_verify(&pubkey, &digest, &signature);
+        apply_signature_confirmation(&env, tx, &owner, nonce)
+    }
 
-        let mut tx = get_tx(&env, tx_id)?;
-        if tx.status != TxStatus::Pending {
-            return Err(Error::WrongStatus);
+    /// Confirm with a legacy v1 signature over
+    /// `b"MSIG1" || pubkey || tx_id_be || nonce_be`, which is not domain
+    /// separated. Only accepted before the governed cutover ledger set with
+    /// [`Self::set_legacy_signature_cutover`]; rejected when none is set.
+    pub fn confirm_with_legacy_signature(
+        env: Env,
+        owner: Address,
+        tx_id: u32,
+        nonce: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        match get_legacy_sig_cutover(&env) {
+            Some(cutover) if env.ledger().sequence() < cutover => {}
+            _ => return Err(Error::LegacySignatureRejected),
         }
-        if is_confirmed(&env, tx_id, &owner) {
-            return Err(Error::AlreadyConfirmed);
-        }
-        if nonce != get_owner_nonce(&env, &owner) {
-            return Err(Error::InvalidNonce);
-        }
-        let pubkey = get_owner_pubkey(&env, &owner).ok_or(Error::MissingPubkey)?;
+        let (tx, pubkey) = check_signature_confirmation(&env, &owner, tx_id, nonce)?;
 
         let mut payload = Bytes::from_slice(&env, b"MSIG1");
         payload.append(&Bytes::from_array(&env, &pubkey.to_array()));
@@ -477,20 +502,67 @@ impl MultisigWallet {
         payload.append(&Bytes::from_array(&env, &nonce.to_be_bytes()));
         env.crypto().ed25519_verify(&pubkey, &payload, &signature);
 
-        set_owner_nonce(&env, &owner, nonce + 1);
-        record_confirmation(&env, tx_id, &owner);
-        tx.confirmations += 1;
-        tx.confirmation_weight += get_owner_weight(&env, &owner) as u64;
+        apply_signature_confirmation(&env, tx, &owner, nonce)
+    }
 
-        if tx.confirmation_weight >= get_threshold(&env) as u64 {
-            tx.status = TxStatus::Ready;
-            tx.execute_after = env.ledger().timestamp() + tx.delay;
+    /// Set the ledger sequence after which legacy v1 signatures are rejected.
+    /// Owner only. The cutover must be in the future, and once it has passed
+    /// it is final: legacy signatures can never be re-enabled.
+    pub fn set_legacy_signature_cutover(
+        env: Env,
+        caller: Address,
+        cutover_ledger: u32,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        caller.require_auth();
+        require_owner(&env, &caller)?;
+
+        let current = env.ledger().sequence();
+        if cutover_ledger <= current {
+            return Err(Error::InvalidCutover);
         }
-        set_tx(&env, &tx);
-
+        if let Some(existing) = get_legacy_sig_cutover(&env) {
+            if existing <= current {
+                return Err(Error::InvalidCutover);
+            }
+        }
+        set_legacy_sig_cutover(&env, cutover_ledger);
         env.events()
-            .publish((symbol_short!("SigConf"),), (tx_id, owner));
+            .publish((symbol_short!("SigCutovr"),), (caller, cutover_ledger));
         Ok(())
+    }
+
+    /// Ledger sequence after which legacy signatures are rejected (0 = none).
+    pub fn get_legacy_signature_cutover(env: Env) -> u32 {
+        get_legacy_sig_cutover(&env).unwrap_or(0)
+    }
+
+    /// The exact 32-byte v2 digest `owner` must sign to confirm `tx_id` with
+    /// `nonce`. See [`Self::confirm_with_signature`].
+    pub fn signature_digest(
+        env: Env,
+        owner: Address,
+        tx_id: u32,
+        nonce: u64,
+    ) -> Result<BytesN<32>, Error> {
+        ensure_initialized(&env)?;
+        require_owner(&env, &owner)?;
+        let tx = get_tx(&env, tx_id)?;
+        let pubkey = get_owner_pubkey(&env, &owner).ok_or(Error::MissingPubkey)?;
+        let digest = signature_digest_v2(&env, &tx, &pubkey, nonce);
+        Ok(BytesN::from_array(&env, &bytes32(&digest)))
+    }
+
+    /// Next wallet nonce to be assigned to a submitted transaction.
+    pub fn get_wallet_nonce(env: Env) -> u64 {
+        get_wallet_nonce(&env)
+    }
+
+    /// Wallet nonce bound to a transaction.
+    pub fn get_transaction_nonce(env: Env, tx_id: u32) -> Result<u64, Error> {
+        ensure_initialized(&env)?;
+        get_tx(&env, tx_id)?;
+        Ok(get_tx_nonce(&env, tx_id))
     }
 
     /// Current off-chain signature nonce of an owner.
@@ -520,6 +592,9 @@ impl MultisigWallet {
             if now < tx.execute_after {
                 return Err(Error::DelayNotElapsed);
             }
+            if is_nonce_consumed(&env, get_tx_nonce(&env, tx_id)) {
+                return Err(Error::NonceAlreadyConsumed);
+            }
         }
 
         let mut executed: Vec<u32> = Vec::new(&env);
@@ -527,6 +602,7 @@ impl MultisigWallet {
             let mut tx = get_tx(&env, tx_id)?;
             tx.status = TxStatus::Executed;
             set_tx(&env, &tx);
+            consume_nonce(&env, get_tx_nonce(&env, tx_id));
             env.events()
                 .publish((symbol_short!("Execute"),), (tx_id, caller.clone()));
             executed.push_back(tx_id);
@@ -606,5 +682,91 @@ fn require_owner(env: &Env, addr: &Address) -> Result<(), Error> {
     if !has_owner(env, addr) {
         return Err(Error::Unauthorized);
     }
+    Ok(())
+}
+
+
+// ── Signature confirmation helpers (#2313) ────────────────────────────────────
+
+/// Domain tag of the v2 signature digest.
+const DIGEST_DOMAIN: &[u8] = b"soroban-multisig-wallet";
+/// Current signature digest format version.
+pub const DIGEST_VERSION: u32 = 2;
+
+fn check_signature_confirmation(
+    env: &Env,
+    owner: &Address,
+    tx_id: u32,
+    nonce: u64,
+) -> Result<(Transaction, BytesN<32>), Error> {
+    ensure_initialized(env)?;
+    require_owner(env, owner)?;
+
+    let tx = get_tx(env, tx_id)?;
+    if tx.status != TxStatus::Pending {
+        return Err(Error::WrongStatus);
+    }
+    if is_confirmed(env, tx_id, owner) {
+        return Err(Error::AlreadyConfirmed);
+    }
+    if nonce != get_owner_nonce(env, owner) {
+        return Err(Error::InvalidNonce);
+    }
+    let pubkey = get_owner_pubkey(env, owner).ok_or(Error::MissingPubkey)?;
+    Ok((tx, pubkey))
+}
+
+/// sha256 over the EIP-712-style preimage:
+/// `domain || version || network_id || wallet_address || pubkey || tx_id ||
+///  wallet_nonce || sha256(tx contents) || owner_nonce`.
+fn signature_digest_v2(env: &Env, tx: &Transaction, pubkey: &BytesN<32>, owner_nonce: u64) -> Bytes {
+    let mut contents = Bytes::new(env);
+    contents.append(&tx.proposer.clone().to_xdr(env));
+    contents.append(&tx.target.clone().to_xdr(env));
+    contents.append(&Bytes::from_array(env, &tx.value.to_be_bytes()));
+    contents.append(&tx.data.clone().to_xdr(env));
+    contents.append(&Bytes::from_array(env, &tx.delay.to_be_bytes()));
+    let contents_hash: BytesN<32> = env.crypto().sha256(&contents).into();
+
+    let mut preimage = Bytes::from_slice(env, DIGEST_DOMAIN);
+    preimage.append(&Bytes::from_array(env, &DIGEST_VERSION.to_be_bytes()));
+    preimage.append(&Bytes::from_array(env, &env.ledger().network_id().to_array()));
+    preimage.append(&env.current_contract_address().to_xdr(env));
+    preimage.append(&Bytes::from_array(env, &pubkey.to_array()));
+    preimage.append(&Bytes::from_array(env, &tx.id.to_be_bytes()));
+    preimage.append(&Bytes::from_array(env, &get_tx_nonce(env, tx.id).to_be_bytes()));
+    preimage.append(&Bytes::from_array(env, &contents_hash.to_array()));
+    preimage.append(&Bytes::from_array(env, &owner_nonce.to_be_bytes()));
+
+    let digest: BytesN<32> = env.crypto().sha256(&preimage).into();
+    Bytes::from_array(env, &digest.to_array())
+}
+
+fn bytes32(b: &Bytes) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    b.copy_into_slice(&mut out);
+    out
+}
+
+fn apply_signature_confirmation(
+    env: &Env,
+    mut tx: Transaction,
+    owner: &Address,
+    nonce: u64,
+) -> Result<(), Error> {
+    let tx_id = tx.id;
+    set_owner_nonce(env, owner, nonce + 1);
+    record_confirmation(env, tx_id, owner);
+    tx.confirmations += 1;
+    tx.confirmation_weight += get_owner_weight(env, owner) as u64;
+
+    if tx.confirmation_weight >= get_threshold(env) as u64 {
+        tx.status = TxStatus::Ready;
+        tx.execute_after = env.ledger().timestamp() + tx.delay;
+    }
+    set_tx(env, &tx);
+
+    env.events()
+        .publish((symbol_short!("SigConf"),), (tx_id, owner.clone()));
     Ok(())
 }

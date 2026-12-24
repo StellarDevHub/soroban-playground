@@ -34,6 +34,31 @@
 //! Soroban executes every contract invocation in the same host transaction.
 //! Any `panic!` / contract error unwinds **all** state mutations in that
 //! transaction — including those made by sub-contracts — guaranteeing atomicity.
+//!
+//! ## Delegation scope (#2323)
+//! A bundle signature must not turn into a reusable capability. Everything
+//! that bounds a bundle is an argument of `execute`, so the caller's
+//! `require_auth` signs over all of it, and Soroban's per-signature nonce
+//! makes that signature single-use:
+//!
+//! - **Allowlist.** `allowlist` enumerates the `(contract, function)` pairs
+//!   the bundle may touch. Every leg must match an entry; the allowlist can
+//!   never contain this executor, so a bundle cannot start another bundle
+//!   through it.
+//! - **No re-delegation.** The executor never authorizes anything on the
+//!   caller's behalf (`authorize_as_current_contract` is not used) and stores
+//!   no delegation, so sub-calls cannot extend or hand on the authority. A
+//!   nested `execute` (re-entry, or a leg that reaches another executor
+//!   instance) needs its own signature from the caller; an in-flight guard
+//!   rejects re-entry outright.
+//! - **All-or-nothing by default.** If a leg fails, the whole bundle reverts.
+//!   A leg may opt out with `allow_failure`, which is part of the signed
+//!   payload; its failure is then rolled back on its own and reported in
+//!   `BundleResult::failed_legs`.
+//! - **Per-leg value caps.** Asset-moving legs (`transfer`, `transfer_from`,
+//!   `approve`, `burn`, `burn_from`) must carry a positive `value_cap`. The
+//!   amount argument must not exceed it, and the caller's balance in that
+//!   token may not drop by more than it across the leg.
 
 #![no_std]
 
@@ -41,8 +66,8 @@
 mod test;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env,
-    IntoVal, Symbol, Val, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, vec, Address, Env, IntoVal,
+    Symbol, TryFromVal, Val, Vec,
 };
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -57,6 +82,22 @@ pub struct Call {
     pub function: Symbol,
     /// Encoded arguments vector.
     pub args: Vec<Val>,
+    /// Per-leg opt-out of atomicity: when `true`, a failure of this leg is
+    /// rolled back on its own and the bundle continues. Signed with the rest
+    /// of the bundle.
+    pub allow_failure: bool,
+    /// Maximum value this leg may move out of the caller's account, in the
+    /// target token's units. Required (> 0) for asset-moving functions;
+    /// must be 0 for any other leg.
+    pub value_cap: i128,
+}
+
+/// One `(contract, function)` pair a bundle is allowed to call.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Target {
+    pub contract: Address,
+    pub function: Symbol,
 }
 
 /// Post-execution invariant condition.
@@ -75,7 +116,7 @@ pub struct PostCondition {
 
 /// Summary of bundle execution emitted as an event.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundleResult {
     /// Total number of sub-calls executed.
     pub calls_executed: u32,
@@ -83,6 +124,8 @@ pub struct BundleResult {
     pub conditions_checked: u32,
     /// `true` if all calls and conditions passed.
     pub success: bool,
+    /// Indexes of `allow_failure` legs that failed (and were rolled back).
+    pub failed_legs: Vec<u32>,
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -104,6 +147,20 @@ pub enum Error {
     /// Bundle exceeded the maximum allowed sub-calls (safety cap).
     TooManyCalls = 6,
     Overflow = 7,
+    /// A leg targets a `(contract, function)` pair that is not in the
+    /// signed allowlist.
+    TargetNotAllowed = 8,
+    /// A leg (or the allowlist) targets this executor: bundles cannot nest.
+    NestedBundle = 9,
+    /// A bundle is already executing in this executor (re-entry).
+    BundleInProgress = 10,
+    /// An asset-moving leg has no positive `value_cap`, or a non-asset leg
+    /// has one.
+    InvalidValueCap = 11,
+    /// An asset-moving leg exceeds its `value_cap`.
+    ValueCapExceeded = 12,
+    /// The allowlist is empty or larger than `MAX_ALLOWLIST`.
+    InvalidAllowlist = 13,
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -112,6 +169,10 @@ pub enum Error {
 const MAX_CALLS: u32 = 25;
 /// Maximum number of post-conditions per bundle.
 const MAX_CONDITIONS: u32 = 20;
+/// Maximum number of allowlist entries per bundle.
+const MAX_ALLOWLIST: u32 = 25;
+/// Temporary-storage flag set while a bundle runs (re-entry guard).
+const KEY_IN_FLIGHT: Symbol = symbol_short!("INFLIGHT");
 
 // ── Post-condition kind constants ─────────────────────────────────────────────
 const KIND_MIN_BALANCE: u32 = 0;
@@ -132,6 +193,7 @@ impl BundleExecutor {
     /// - `caller`      – The account authorizing the bundle. Their auth is
     ///                   forwarded to each sub-call that requires it.
     /// - `calls`       – Ordered list of sub-call instructions.
+    /// - `allowlist`   – The `(contract, function)` pairs this bundle may call.
     /// - `conditions`  – Optional post-execution invariant checks.
     ///
     /// # Returns
@@ -141,8 +203,11 @@ impl BundleExecutor {
         env: Env,
         caller: Address,
         calls: Vec<Call>,
+        allowlist: Vec<Target>,
         conditions: Vec<PostCondition>,
     ) -> Result<BundleResult, Error> {
+        // Signs over the calls (with their failure flags and value caps), the
+        // allowlist and the conditions; single-use through the auth nonce.
         caller.require_auth();
 
         let call_count = calls.len();
@@ -157,6 +222,13 @@ impl BundleExecutor {
         if cond_count > MAX_CONDITIONS {
             return Err(Error::TooManyCalls);
         }
+        check_scope(&env, &calls, &allowlist)?;
+
+        // Re-entry guard: a sub-call cannot start another bundle here.
+        if env.storage().temporary().has(&KEY_IN_FLIGHT) {
+            return Err(Error::BundleInProgress);
+        }
+        env.storage().temporary().set(&KEY_IN_FLIGHT, &true);
 
         // ── Snapshot pre-call balances for BalanceChanged conditions ──────────
         let mut pre_balances: Vec<i128> = vec![&env];
@@ -166,12 +238,43 @@ impl BundleExecutor {
         }
 
         // ── Execute sub-calls sequentially ────────────────────────────────────
+        let mut failed_legs: Vec<u32> = vec![&env];
         for i in 0..calls.len() {
             let call = calls.get(i).unwrap();
-            // Invoke the target contract. Soroban panics on sub-call failure,
-            // which rolls back the entire transaction atomically.
-            let _result: Val =
-                env.invoke_contract(&call.contract, &call.function, call.args.clone());
+            let moves_assets = is_asset_moving(&env, &call.function);
+            let before = if moves_assets {
+                snapshot_balance(&env, &call.contract, &caller)
+            } else {
+                0
+            };
+
+            let outcome = env.try_invoke_contract::<Val, soroban_sdk::Error>(
+                &call.contract,
+                &call.function,
+                call.args.clone(),
+            );
+            let ok = matches!(outcome, Ok(Ok(_)));
+            if !ok {
+                if call.allow_failure {
+                    // The failed leg's own changes are already rolled back.
+                    failed_legs.push_back(i);
+                    env.events()
+                        .publish((symbol_short!("leg_fail"),), (i, call.contract.clone()));
+                    continue;
+                }
+                // All-or-nothing: returning an error reverts every leg.
+                env.events()
+                    .publish((symbol_short!("leg_fail"),), (i, call.contract.clone()));
+                return Err(Error::SubCallFailed);
+            }
+
+            if moves_assets {
+                let after = snapshot_balance(&env, &call.contract, &caller);
+                let spent = before.checked_sub(after).ok_or(Error::Overflow)?;
+                if spent > call.value_cap {
+                    return Err(Error::ValueCapExceeded);
+                }
+            }
         }
 
         // ── Evaluate post-conditions ──────────────────────────────────────────
@@ -206,10 +309,13 @@ impl BundleExecutor {
         }
 
         // ── Emit success summary event ────────────────────────────────────────
+        env.storage().temporary().remove(&KEY_IN_FLIGHT);
+
         let result = BundleResult {
             calls_executed: call_count,
             conditions_checked: cond_count,
             success: true,
+            failed_legs,
         };
 
         env.events().publish(
@@ -227,6 +333,7 @@ impl BundleExecutor {
     pub fn validate(
         env: Env,
         calls: Vec<Call>,
+        allowlist: Vec<Target>,
         conditions: Vec<PostCondition>,
     ) -> Result<u32, Error> {
         let call_count = calls.len();
@@ -240,6 +347,7 @@ impl BundleExecutor {
         if conditions.len() > MAX_CONDITIONS {
             return Err(Error::TooManyCalls);
         }
+        check_scope(&env, &calls, &allowlist)?;
 
         for cond in conditions.iter() {
             match cond.kind {
@@ -262,6 +370,73 @@ impl BundleExecutor {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Token functions that move (or grant the right to move) the caller's assets.
+fn is_asset_moving(env: &Env, function: &Symbol) -> bool {
+    for name in ["transfer", "transfer_from", "approve", "burn", "burn_from"] {
+        if *function == Symbol::new(env, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Position of the amount argument of an asset-moving token function.
+fn amount_arg_index(env: &Env, function: &Symbol) -> u32 {
+    if *function == Symbol::new(env, "burn") {
+        1 // burn(from, amount)
+    } else if *function == Symbol::new(env, "transfer_from") {
+        3 // transfer_from(spender, from, to, amount)
+    } else {
+        // transfer(from, to, amount), approve(from, spender, amount, ..),
+        // burn_from(spender, from, amount)
+        2
+    }
+}
+
+/// Check the bundle stays inside its signed scope (#2323): a valid allowlist
+/// that excludes this executor, every leg on the allowlist, and value caps
+/// present and respected by each asset-moving leg's amount argument.
+fn check_scope(env: &Env, calls: &Vec<Call>, allowlist: &Vec<Target>) -> Result<(), Error> {
+    if allowlist.is_empty() || allowlist.len() > MAX_ALLOWLIST {
+        return Err(Error::InvalidAllowlist);
+    }
+    let me = env.current_contract_address();
+    for target in allowlist.iter() {
+        if target.contract == me {
+            return Err(Error::NestedBundle);
+        }
+    }
+    for call in calls.iter() {
+        if call.contract == me {
+            return Err(Error::NestedBundle);
+        }
+        let target = Target {
+            contract: call.contract.clone(),
+            function: call.function.clone(),
+        };
+        if !allowlist.contains(&target) {
+            return Err(Error::TargetNotAllowed);
+        }
+        if is_asset_moving(env, &call.function) {
+            if call.value_cap <= 0 {
+                return Err(Error::InvalidValueCap);
+            }
+            let amount: Option<i128> = call
+                .args
+                .get(amount_arg_index(env, &call.function))
+                .and_then(|v| i128::try_from_val(env, &v).ok());
+            match amount {
+                Some(a) if a >= 0 && a <= call.value_cap => {}
+                Some(_) => return Err(Error::ValueCapExceeded),
+                None => return Err(Error::InvalidValueCap),
+            }
+        } else if call.value_cap != 0 {
+            return Err(Error::InvalidValueCap);
+        }
+    }
+    Ok(())
+}
 
 /// Query a SAC/token contract's `balance(account)` function.
 ///

@@ -1,4 +1,4 @@
-﻿import express from 'express';
+import express from 'express';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import eventSchemaService from '../services/eventSchemaService.js';
 import { sendSuccess } from '../utils/response.js';

@@ -77,6 +77,9 @@ impl Fixture {
             extension_window: 10,
             extension_seconds: 15,
             max_extensions: if extensions { 2 } else { 0 },
+            pricing: PricingMode::FirstPrice,
+            start_price: 0,
+            decay_duration: 0,
         };
         Self { env, id, config }
     }
@@ -512,6 +515,213 @@ fn exhaustive_ring_profiles_preserve_revenue_and_collateral_invariants() {
                     winner
                 );
             }
+        }
+    }
+}
+
+// ── Pricing modes and mempool-observer simulations (#2308) ──────────────────
+
+fn priced(pricing: PricingMode, start_price: i128, decay_duration: u64) -> Fixture {
+    let mut f = Fixture::uninitialized(false);
+    f.config.pricing = pricing;
+    f.config.start_price = start_price;
+    f.config.decay_duration = decay_duration;
+    f.client().initialize(&f.config);
+    f
+}
+
+fn nft_owner(f: &Fixture) -> Address {
+    TestNftClient::new(&f.env, &f.config.nft).owner_of(&1)
+}
+
+#[test]
+fn vickrey_winner_pays_the_second_highest_revealed_bid() {
+    let f = priced(PricingMode::SecondPrice, 0, 0);
+    let (a, b, c) = (f.bidder(), f.bidder(), f.bidder());
+    f.commit(&a, 30, 1);
+    f.commit(&b, 50, 2);
+    f.commit(&c, 40, 3);
+    f.time(200);
+    // Reveal order does not matter.
+    f.reveal(&b, 50, 2);
+    f.reveal(&a, 30, 1);
+    f.reveal(&c, 40, 3);
+    assert_eq!(f.client().get_auction().second_bid, 40);
+    f.time(300);
+    f.client().settle();
+
+    assert_eq!(nft_owner(&f), b);
+    assert_eq!(f.client().get_auction().clearing_price, 40);
+    assert_eq!(f.balance(&f.config.seller), 40);
+    assert_eq!(f.client().claim_bid(&b), 60);
+    assert_eq!(f.client().claim_bid(&a), 100);
+    assert_eq!(f.client().claim_bid(&c), 100);
+    assert_eq!(f.balance(&f.id), 0);
+}
+
+#[test]
+fn vickrey_single_bidder_pays_the_reserve() {
+    let f = priced(PricingMode::SecondPrice, 0, 0);
+    let a = f.bidder();
+    f.commit(&a, 80, 1);
+    f.time(200);
+    f.reveal(&a, 80, 1);
+    f.time(300);
+    f.client().settle();
+    assert_eq!(f.client().get_auction().clearing_price, f.config.reserve);
+    assert_eq!(f.client().claim_bid(&a), 100 - f.config.reserve);
+}
+
+#[test]
+fn vickrey_tie_pays_the_tied_amount() {
+    let f = priced(PricingMode::SecondPrice, 0, 0);
+    let (a, b) = (f.bidder(), f.bidder());
+    f.commit(&a, 50, 1);
+    f.commit(&b, 50, 2);
+    f.time(200);
+    f.reveal(&b, 50, 2);
+    f.reveal(&a, 50, 1);
+    f.time(300);
+    f.client().settle();
+    // Earlier commitment wins the tie and pays the equal second bid.
+    assert_eq!(nft_owner(&f), a);
+    assert_eq!(f.client().get_auction().clearing_price, 50);
+}
+
+#[test]
+fn decay_mode_charges_the_curve_price_at_reveal_close() {
+    // 90 at start (t=100), falling to the reserve of 10 over 400s:
+    // at reveal close (t=300) the price is 90 - 80 * 200 / 400 = 50.
+    let f = priced(PricingMode::DecayAtRevealClose, 90, 400);
+    assert_eq!(decay_price(&f.config, 300), 50);
+    let (a, b) = (f.bidder(), f.bidder());
+    f.commit(&a, 70, 1);
+    f.commit(&b, 60, 2);
+    f.time(200);
+    f.reveal(&a, 70, 1);
+    f.reveal(&b, 60, 2);
+    f.time(300);
+    f.client().settle();
+
+    assert_eq!(nft_owner(&f), a);
+    assert_eq!(f.client().get_auction().clearing_price, 50);
+    assert_eq!(f.balance(&f.config.seller), 50);
+    assert_eq!(f.client().claim_bid(&a), 50);
+    assert_eq!(f.client().claim_bid(&b), 100);
+}
+
+#[test]
+fn decay_mode_leaves_the_lot_unsold_below_the_curve_price() {
+    let f = priced(PricingMode::DecayAtRevealClose, 90, 400);
+    let a = f.bidder();
+    f.commit(&a, 40, 1);
+    f.time(200);
+    f.reveal(&a, 40, 1);
+    f.time(300);
+    f.client().settle();
+
+    assert_eq!(f.client().get_auction().winner, None);
+    assert_eq!(nft_owner(&f), f.config.seller);
+    assert_eq!(f.balance(&f.config.seller), 0);
+    assert_eq!(f.client().claim_bid(&a), 100);
+}
+
+#[test]
+fn decay_curve_is_clamped_to_its_endpoints() {
+    let f = priced(PricingMode::DecayAtRevealClose, 90, 100);
+    assert_eq!(decay_price(&f.config, 50), 90);
+    assert_eq!(decay_price(&f.config, 100), 90);
+    assert_eq!(decay_price(&f.config, 150), 50);
+    assert_eq!(decay_price(&f.config, 200), f.config.reserve);
+    assert_eq!(decay_price(&f.config, 10_000), f.config.reserve);
+}
+
+#[test]
+fn invalid_decay_configs_are_rejected() {
+    for (start_price, decay_duration) in [(5, 100), (101, 100), (50, 0)] {
+        let mut f = Fixture::uninitialized(false);
+        f.config.pricing = PricingMode::DecayAtRevealClose;
+        f.config.start_price = start_price;
+        f.config.decay_duration = decay_duration;
+        assert_eq!(
+            f.client().try_initialize(&f.config),
+            Err(Ok(Error::InvalidConfig)),
+            "{start_price}/{decay_duration}"
+        );
+    }
+}
+
+/// A mempool observer sees every commitment but learns nothing it can act on:
+/// commitments are uniform-collateral hashes, bids cannot be placed or changed
+/// once they become visible, and a last-second commit only extends the window.
+#[test]
+fn mempool_observer_cannot_snipe_the_terminal_block() {
+    let mut f = Fixture::uninitialized(true);
+    f.config.pricing = PricingMode::SecondPrice;
+    f.client().initialize(&f.config);
+    let honest_high = f.bidder();
+    let honest_low = f.bidder();
+    let sniper = f.bidder();
+
+    f.commit(&honest_high, 60, 1);
+    f.commit(&honest_low, 40, 2);
+
+    // What the observer sees: an opaque hash and identical collateral, whatever the bid.
+    let auction = f.client().get_auction();
+    assert_ne!(f.hash(&honest_high, 60, 1), f.hash(&honest_high, 61, 1));
+    assert_eq!(f.balance(&honest_high), f.balance(&honest_low));
+
+    // Committing in the terminal window extends commitments instead of closing them.
+    f.time(auction.commit_end - 1);
+    f.commit(&sniper, 61, 3);
+    let extended = f.client().get_auction();
+    assert_eq!(extended.commit_end, auction.commit_end + f.config.extension_seconds);
+
+    // Once reveals start, the observer can neither commit nor change a bid.
+    f.time(extended.commit_end);
+    f.reveal(&honest_high, 60, 1);
+    let late = f.bidder();
+    assert_eq!(
+        f.client().try_commit_bid(&late, &f.hash(&late, 61, 4)),
+        Err(Ok(Error::WrongPhase))
+    );
+    assert_eq!(
+        f.client()
+            .try_reveal_bid(&sniper, &99, &BytesN::from_array(&f.env, &[3; 32])),
+        Err(Ok(Error::InvalidReveal))
+    );
+    f.reveal(&sniper, 61, 3);
+    f.reveal(&honest_low, 40, 2);
+    f.time(f.client().get_auction().reveal_end);
+    f.client().settle();
+
+    // The blind sniper won only by outbidding the honest top bid, and under
+    // Vickrey pays that bid: the seller loses no surplus to the sniper.
+    assert_eq!(nft_owner(&f), sniper);
+    assert_eq!(f.client().get_auction().clearing_price, 60);
+    assert_eq!(f.balance(&f.config.seller), 60);
+}
+
+/// Sniper profit against honest bidders collapses to zero across bid profiles:
+/// whoever wins, the seller receives at least the honest second-highest bid.
+#[test]
+fn vickrey_revenue_is_never_below_the_honest_second_bid() {
+    for sniper_bid in [10, 39, 41, 59, 61, 100] {
+        let f = priced(PricingMode::SecondPrice, 0, 0);
+        let (h1, h2, sniper) = (f.bidder(), f.bidder(), f.bidder());
+        f.commit(&h1, 60, 1);
+        f.commit(&h2, 40, 2);
+        f.commit(&sniper, sniper_bid, 3);
+        f.time(200);
+        f.reveal(&h1, 60, 1);
+        f.reveal(&h2, 40, 2);
+        f.reveal(&sniper, sniper_bid, 3);
+        f.time(300);
+        f.client().settle();
+        let revenue = f.balance(&f.config.seller);
+        assert!(revenue >= 40, "sniper bid {sniper_bid}: revenue {revenue}");
+        if sniper_bid > 60 {
+            assert_eq!(revenue, 60);
         }
     }
 }

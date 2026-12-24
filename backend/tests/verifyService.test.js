@@ -122,6 +122,10 @@ describe('VerifyService', () => {
     expect(result.status).toBe('mismatch');
     expect(result.verified).toBe(false);
     expect(result.wasmHash).not.toBe(result.onChainWasmHash);
+    // A mismatch must carry a structured report, not just the generic
+    // WASM_HASH_MISMATCH code with no indication of where the two builds
+    // diverge (#2365).
+    expect(result.error.mismatchReport).toBeTruthy();
   });
 
   it('compiles source when no WASM artifact is supplied', async () => {

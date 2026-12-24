@@ -103,6 +103,41 @@ async function writeRecord(storeKey, record, ttlSeconds = DEFAULT_TTL_SECONDS) {
 }
 
 /**
+ * Atomically claim `storeKey` for this request: succeeds only if no record
+ * currently exists, in one indivisible operation (Redis `SET ... NX`, or a
+ * synchronous has/set pair against the in-memory LRU — safe because nothing
+ * async runs between the check and the set on that path).
+ *
+ * This is what makes concurrent duplicate requests under the same key race
+ * safely: a plain read-then-write would let every caller in a true retry
+ * storm observe "no record yet" before any of them wrote the in-flight
+ * sentinel, defeating exactly-once execution.
+ *
+ * @returns {Promise<boolean>} true if this call won the claim.
+ */
+async function claimRecord(storeKey, record, ttlSeconds = DEFAULT_TTL_SECONDS) {
+  const serialised = JSON.stringify(record);
+  const redis = await getRedis();
+  if (redis) {
+    try {
+      const result = await redis.set(
+        `${REDIS_PREFIX}${storeKey}`,
+        serialised,
+        'EX',
+        ttlSeconds,
+        'NX'
+      );
+      return result === 'OK';
+    } catch {
+      // Fall through to memory store
+    }
+  }
+  if (memoryStore.has(storeKey)) return false;
+  memoryStore.set(storeKey, record, { ttl: ttlSeconds * 1000 });
+  return true;
+}
+
+/**
  * Delete an idempotency record (used to clean up in-flight sentinels on error).
  */
 async function deleteRecord(storeKey) {
@@ -145,6 +180,16 @@ function buildStoreKey(tenantId, rawKey, method, path) {
   return hash;
 }
 
+/**
+ * Fingerprint the request body so a later request presenting the same
+ * Idempotency-Key can be distinguished from a genuine retry (identical
+ * body) versus a conflicting reuse of the key with different parameters.
+ */
+function fingerprintBody(body) {
+  const canonical = JSON.stringify(body ?? {});
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
 // ── Response interception ─────────────────────────────────────────────────────
 
 /**
@@ -155,7 +200,7 @@ function buildStoreKey(tenantId, rawKey, method, path) {
  * @param {string} storeKey
  * @param {number} [ttlSeconds]
  */
-function interceptResponse(res, storeKey, ttlSeconds) {
+function interceptResponse(res, storeKey, ttlSeconds, fingerprint) {
   const originalJson = res.json.bind(res);
   const originalSend = res.send.bind(res);
 
@@ -184,6 +229,7 @@ function interceptResponse(res, storeKey, ttlSeconds) {
         body: serialisedBody,
         contentType: res.get('Content-Type') || 'application/json',
         completedAt: new Date().toISOString(),
+        fingerprint,
       };
 
       // Fire-and-forget — do not delay the client response
@@ -260,8 +306,16 @@ export function idempotency({
       });
     }
 
-    // Resolve tenant for key namespacing
-    const tenantId = req.tenant?.id || req.auth?.organizationId || 'global';
+    // Resolve a principal for key namespacing. Falls back to the same
+    // apiKeyId/IP identity rateLimitMiddleware already uses, so anonymous
+    // callers on routes with no tenant context (e.g. compile/deploy) still
+    // get collision-safe idempotency instead of sharing one 'global' bucket.
+    const tenantId =
+      req.tenant?.id ||
+      req.auth?.organizationId ||
+      (req.auth?.apiKeyId ? `apikey:${req.auth.apiKeyId}` : null) ||
+      (req.clientIp || req.ip ? `ip:${req.clientIp || req.ip}` : null) ||
+      'global';
     if (requireTenant && tenantId === 'global') {
       return res.status(401).json({
         error:
@@ -271,17 +325,52 @@ export function idempotency({
     }
 
     const storeKey = buildStoreKey(tenantId, rawKey, method, req.path);
+    const fingerprint = fingerprintBody(req.body);
 
-    // ── Check for existing record ────────────────────────────────────────────
-    let record;
+    // ── Atomically claim the key ─────────────────────────────────────────────
+    // A plain "read, then write" here would let every request in a true
+    // concurrent retry storm see "no record yet" before any of them claims
+    // the key, so this must be a single indivisible operation.
+    let claimed;
     try {
-      record = await readRecord(storeKey);
+      claimed = await claimRecord(
+        storeKey,
+        { status: undefined, fingerprint },
+        ttlSeconds
+      );
     } catch {
       // Storage error — degrade gracefully and let the request through
       return next();
     }
 
-    if (record) {
+    if (!claimed) {
+      // Someone already holds this key — read what they claimed it with
+      // (guaranteed to exist, since the claim above only fails when a record
+      // is already present) and resolve as conflict / in-flight / replay.
+      let record;
+      try {
+        record = await readRecord(storeKey);
+      } catch {
+        return next();
+      }
+      if (!record) {
+        // The holder's record expired between the failed claim and this
+        // read — fail open rather than block the request forever.
+        return next();
+      }
+
+      // The same Idempotency-Key reused with a different request body is a
+      // genuine client bug, not a retry — distinguish it from a legitimate
+      // replay (IETF idempotency-key draft: respond 422, do not execute).
+      if (record.fingerprint && record.fingerprint !== fingerprint) {
+        return res.status(422).json({
+          error:
+            'Idempotency-Key was already used with a different request payload.',
+          code: 'IDEMPOTENCY_KEY_CONFLICT',
+          idempotencyKey: rawKey,
+        });
+      }
+
       if (record === INFLIGHT_SENTINEL || record.status === undefined) {
         // Concurrent duplicate request
         return res.status(409).json({
@@ -307,21 +396,13 @@ export function idempotency({
       return res.status(record.status).json(parsedBody);
     }
 
-    // ── New key: mark as in-flight ───────────────────────────────────────────
-    try {
-      await writeRecord(storeKey, { status: undefined }, ttlSeconds);
-    } catch {
-      // If we can't write the sentinel, proceed without idempotency protection
-      // rather than failing the request entirely.
-      return next();
-    }
-
+    // Claim won: this request is the sole executor for this key right now.
     // Attach key metadata to the request for downstream logging / tracing
     req.idempotencyKey = rawKey;
     req.idempotencyStoreKey = storeKey;
 
     // Intercept the outgoing response to capture and store the result
-    interceptResponse(res, storeKey, ttlSeconds);
+    interceptResponse(res, storeKey, ttlSeconds, fingerprint);
 
     // Propagate any unhandled errors to clean up the in-flight sentinel
     const originalNext = next;

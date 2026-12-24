@@ -58,6 +58,12 @@ pub enum InstanceKey {
     MaxDelay,
     OwnerCount,
     TxCount,
+    /// Per-wallet nonce counter; each submitted transaction takes the next
+    /// value, which is bound into signature digests and consumed on execution.
+    WalletNonce,
+    /// Ledger sequence after which legacy (v1) signatures are rejected.
+    /// Absent means legacy signatures are never accepted.
+    LegacySigCutover,
 }
 
 #[contracttype]
@@ -76,6 +82,10 @@ pub enum DataKey {
     OwnerPubkey(Address),
     /// Per-owner monotonic nonce consumed by off-chain signature confirms.
     OwnerNonce(Address),
+    /// Wallet nonce assigned to a transaction at submission.
+    TxNonce(u32),
+    /// Marks a wallet nonce as consumed by an execution.
+    NonceConsumed(u64),
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -108,4 +118,10 @@ pub enum Error {
     MissingPubkey = 20,
     /// Signature nonce does not match the owner's current nonce.
     InvalidNonce = 21,
+    /// Legacy (v1) signature submitted outside the governed cutover window.
+    LegacySignatureRejected = 22,
+    /// Cutover ledger must be in the future and cannot change once passed.
+    InvalidCutover = 23,
+    /// The transaction's wallet nonce was already consumed by an execution.
+    NonceAlreadyConsumed = 24,
 }

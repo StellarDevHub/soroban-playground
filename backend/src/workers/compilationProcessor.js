@@ -3,6 +3,7 @@
 
 import { compileContract } from '../services/compileService.js';
 import { getWss } from '../websocket.js';
+import { withJobSpan } from '../utils/tracing.js';
 
 import {
   JobError,
@@ -32,6 +33,12 @@ function trySendWsMessage(payload) {
  * Runs in background worker pool.
  */
 export default async function compilationProcessor(job) {
+  return withJobSpan(job, 'bullmq.compilation', async () => {
+    return processCompilationJob(job);
+  });
+}
+
+async function processCompilationJob(job) {
   const startTime = Date.now();
   console.log(
     `[Compilation Worker] Processing job ${job.id} (Attempt ${job.attemptsMade + 1})`

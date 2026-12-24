@@ -1,10 +1,24 @@
 import { Address, xdr, hash } from '@stellar/stellar-sdk';
+
+const mockCalibrationStore = new Map();
+jest.mock('../src/services/redisService.js', () => ({
+  __esModule: true,
+  default: {
+    get: jest.fn(async (key) => mockCalibrationStore.get(key) ?? null),
+    set: jest.fn(async (key, value) => {
+      mockCalibrationStore.set(key, value);
+      return 'OK';
+    }),
+  },
+}));
+
 import {
   applySafetyBuffer,
   buildSimulationReport,
   normalizeResourceUsage,
   parseRestorePreamble,
   parseSorobanTransactionData,
+  recordFallbackOutcome,
   runSimulation,
 } from '../src/services/simulationService.js';
 
@@ -271,6 +285,87 @@ describe('simulationService - Soroban RPC CPU, memory, and footprint accounting'
       expect(report.cpuInstructions).toBeGreaterThan(0);
       expect(report.memoryBytes).toBeGreaterThan(0);
       expect(BigInt(report.fees.minResourceFee)).toBeGreaterThan(0n);
+    });
+
+    describe('fallback confidence scoring (outage injection)', () => {
+      beforeEach(() => {
+        mockCalibrationStore.clear();
+      });
+
+      test('a real RPC simulation is always reported as simulated confidence, never acknowledgment-required', async () => {
+        const report = await runSimulation('AAAA_HELLO_XDR', 'testnet', {
+          simulateFn: async () => ({
+            cost: { cpuInsns: '1000', memBytes: '2000' },
+            minResourceFee: '500',
+          }),
+        });
+
+        expect(report.fallback).toBe(false);
+        expect(report.confidence.level).toBe('simulated');
+        expect(report.confidence.requiresAcknowledgment).toBe(false);
+      });
+
+      test('an RPC outage with no prior calibration data degrades to heuristic and requires acknowledgment', async () => {
+        const report = await runSimulation('AAAA_OUTAGE_XDR', 'testnet', {
+          simulateFn: async () => {
+            throw new Error('simulated RPC outage');
+          },
+        });
+
+        expect(report.fallback).toBe(true);
+        expect(report.confidence.level).toBe('heuristic');
+        expect(report.confidence.requiresAcknowledgment).toBe(true);
+        expect(report.confidence.requiresAcknowledgmentReason).toMatch(
+          /unavailable/i
+        );
+      });
+
+      test('an RPC outage with fresh calibration data degrades to calibrated-fallback, not simulated', async () => {
+        await recordFallbackOutcome('testnet', 1000, 1300);
+
+        const report = await runSimulation('AAAA_OUTAGE_XDR', 'testnet', {
+          simulateFn: async () => {
+            throw new Error('simulated RPC outage');
+          },
+        });
+
+        expect(report.fallback).toBe(true);
+        expect(report.confidence.level).toBe('calibrated-fallback');
+        expect(report.confidence.requiresAcknowledgment).toBe(false);
+        expect(report.confidence.calibrationSamples).toBe(1);
+        // The bound widens the raw heuristic estimate rather than passing
+        // it through unverified — confidence must never silently present a
+        // fallback result as if its number were as trustworthy as a real
+        // simulation's.
+        expect(BigInt(report.fees.estimatedTotalFee)).toBeGreaterThan(0n);
+      });
+
+      test('stale calibration data (older than the tolerance) degrades back to heuristic instead of silently staying calibrated', async () => {
+        await recordFallbackOutcome('testnet', 1000, 1300);
+        const key = 'sim_calibration:testnet';
+        const stored = JSON.parse(mockCalibrationStore.get(key));
+        stored.updatedAt = Date.now() - 1000 * 60 * 60 * 24; // 1 day old
+        mockCalibrationStore.set(key, JSON.stringify(stored));
+
+        const report = await runSimulation('AAAA_OUTAGE_XDR', 'testnet', {
+          simulateFn: async () => {
+            throw new Error('simulated RPC outage');
+          },
+        });
+
+        expect(report.confidence.level).toBe('heuristic');
+        expect(report.confidence.requiresAcknowledgment).toBe(true);
+        expect(report.confidence.requiresAcknowledgmentReason).toMatch(
+          /freshness tolerance/i
+        );
+      });
+
+      test('recordFallbackOutcome ignores non-finite or non-positive inputs instead of corrupting the calibration record', async () => {
+        expect(await recordFallbackOutcome('testnet', 0, 100)).toBeNull();
+        expect(await recordFallbackOutcome('testnet', -5, 100)).toBeNull();
+        expect(await recordFallbackOutcome('testnet', 100, NaN)).toBeNull();
+        expect(mockCalibrationStore.size).toBe(0);
+      });
     });
 
     test('normalizeResourceUsage handles RPC responses without transactionData using cost fields', () => {

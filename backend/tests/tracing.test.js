@@ -43,6 +43,14 @@ jest.mock('@opentelemetry/exporter-zipkin', () => ({
   ZipkinExporter: jest.fn().mockImplementation(() => ({})),
 }));
 
+jest.mock('@opentelemetry/exporter-trace-otlp-grpc', () => ({
+  OTLPTraceExporter: jest.fn().mockImplementation(() => ({})),
+}));
+
+jest.mock('@opentelemetry/core', () => ({
+  W3CTraceContextPropagator: jest.fn().mockImplementation(() => ({})),
+}));
+
 jest.mock('@opentelemetry/auto-instrumentations-node', () => ({
   getNodeAutoInstrumentations: jest.fn().mockReturnValue([]),
 }));
@@ -104,32 +112,17 @@ describe('Distributed Tracing', () => {
   });
 
   describe('Disabled tracing', () => {
-    it('returns null when tracing is disabled', () => {
-      // We need to modify the config mock for this test
+    it('returns null when tracing is disabled without leaking state', () => {
       const config = require('../src/config/index.js').default;
       const originalEnabled = config.tracing.enabled;
       config.tracing.enabled = false;
-
-      // Re-import to get fresh module state
-      jest.resetModules();
-      jest.mock('../src/config/index.js', () => ({
-        __esModule: true,
-        default: {
-          tracing: {
-            enabled: false,
-            serviceName: 'test',
-            serviceVersion: '1.0.0',
-          },
-          app: { env: 'development' },
-        },
-      }));
-
-      const { initializeTracing: initDisabled } = require('../src/tracing.js');
-      const result = initDisabled();
-      expect(result).toBeNull();
-      expect(mockSdkStart).not.toHaveBeenCalled();
-
-      config.tracing.enabled = originalEnabled;
+      try {
+        const result = initializeTracing();
+        expect(result).toBeNull();
+        expect(mockSdkStart).not.toHaveBeenCalled();
+      } finally {
+        config.tracing.enabled = originalEnabled;
+      }
     });
   });
 
@@ -181,6 +174,69 @@ describe('Distributed Tracing', () => {
       );
 
       config.tracing.zipkinEndpoint = undefined;
+    });
+  });
+
+  describe('OTLP exporter', () => {
+    it('creates OTLPTraceExporter when OTEL_EXPORTER_OTLP_ENDPOINT is set', () => {
+      const original = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      process.env.OTEL_EXPORTER_OTLP_ENDPOINT = 'http://otel-collector:4317';
+      try {
+        const {
+          OTLPTraceExporter,
+        } = require('@opentelemetry/exporter-trace-otlp-grpc');
+        initializeTracing();
+        expect(OTLPTraceExporter).toHaveBeenCalledWith(
+          expect.objectContaining({
+            url: 'http://otel-collector:4317',
+          })
+        );
+      } finally {
+        if (original === undefined) {
+          delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+        } else {
+          process.env.OTEL_EXPORTER_OTLP_ENDPOINT = original;
+        }
+      }
+    });
+  });
+
+  describe('BullMQ trace context propagation', () => {
+    it('injects _traceContext into job payload and extracts it in worker span', async () => {
+      const {
+        injectJobTraceContext,
+        extractJobTraceContext,
+        withJobSpan,
+      } = require('../src/utils/tracing.js');
+
+      const payload = injectJobTraceContext({ source: 'fn main() {}' });
+      expect(payload).toHaveProperty('_traceContext');
+      expect(typeof payload._traceContext).toBe('object');
+
+      const fakeJob = {
+        id: 'job-1',
+        queueName: 'compilation',
+        data: {
+          ...payload,
+          _traceContext: {
+            traceparent:
+              '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+          },
+        },
+      };
+
+      const extracted = extractJobTraceContext(fakeJob);
+      expect(extracted).toBeDefined();
+
+      const result = await withJobSpan(
+        fakeJob,
+        'bullmq.compilation',
+        async (span) => {
+          expect(span).toBeDefined();
+          return 'ok';
+        }
+      );
+      expect(result).toBe('ok');
     });
   });
 });

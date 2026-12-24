@@ -73,4 +73,51 @@ describe('resolveClientIp spoofing defence', () => {
   it('normalises IPv4-mapped IPv6 peers', () => {
     expect(resolve({}, '::ffff:203.0.113.9')).toBe('203.0.113.9');
   });
+
+  // Issue #2362 — forged chains beyond the trusted boundary must not
+  // influence resolution, and the untrusted segment must be structurally
+  // sane (bounded length, no repeated addresses).
+  describe('forwarded-chain trust boundary anomalies', () => {
+    it('falls back to the socket address when the chain exceeds the configured max hop count', () => {
+      const padded = Array.from({ length: 25 }, (_, i) => `198.51.100.${i}`).join(
+        ', '
+      );
+      expect(
+        resolve({ 'x-forwarded-for': padded }, '10.0.0.1', {
+          maxForwardedHops: 10,
+        })
+      ).toBe('10.0.0.1');
+    });
+
+    it('falls back to the socket address when the untrusted segment repeats an address', () => {
+      expect(
+        resolve(
+          { 'x-forwarded-for': '203.0.113.50, 203.0.113.50, 10.0.0.2' },
+          '10.0.0.1'
+        )
+      ).toBe('10.0.0.1');
+    });
+
+    it('still honours a legitimate chain within the trusted depth once anomaly checks pass', () => {
+      expect(
+        resolve(
+          { 'x-forwarded-for': '203.0.113.50, 10.0.0.3, 10.0.0.2' },
+          '10.0.0.1',
+          { maxForwardedHops: 10 }
+        )
+      ).toBe('203.0.113.50');
+    });
+
+    it('does not flag a legitimate long-but-reasonable chain as an anomaly', () => {
+      expect(
+        resolve(
+          {
+            'x-forwarded-for': '203.0.113.50, 10.0.0.4, 10.0.0.3, 10.0.0.2',
+          },
+          '10.0.0.1',
+          { maxForwardedHops: 10 }
+        )
+      ).toBe('203.0.113.50');
+    });
+  });
 });

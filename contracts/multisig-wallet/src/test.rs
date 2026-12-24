@@ -1440,7 +1440,20 @@ fn test_keypair(env: &Env, seed_byte: u8) -> (SigningKey, BytesN<32>) {
     (signing, BytesN::from_array(env, &verify_bytes))
 }
 
-/// The exact payload the contract verifies: b"MSIG1" || pubkey || tx_be || nonce_be.
+/// Sign the contract's v2 domain-separated digest (#2313).
+fn sign_digest(
+    client: &MultisigWalletClient,
+    signing: &SigningKey,
+    owner: &Address,
+    tx_id: u32,
+    nonce: u64,
+) -> BytesN<64> {
+    let digest = client.signature_digest(owner, &tx_id, &nonce);
+    let sig = signing.sign(&digest.to_array());
+    BytesN::from_array(&client.env, &sig.to_bytes())
+}
+
+/// The legacy v1 payload: b"MSIG1" || pubkey || tx_be || nonce_be.
 fn signature_message(pubkey: &[u8; 32], tx_id: u32, nonce: u64) -> std::vec::Vec<u8> {
     let mut msg = std::vec::Vec::new();
     msg.extend_from_slice(b"MSIG1");
@@ -1462,8 +1475,8 @@ fn test_confirm_with_signature_ok_and_consumes_nonce() {
 
     let target = Address::generate(&env);
     let id = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
-    let sig = signing.sign(&signature_message(&pubkey.to_array(), id, 0));
-    client.confirm_with_signature(&a, &id, &0, &BytesN::from_array(&env, &sig.to_bytes()));
+    let sig = sign_digest(&client, &signing, &a, id, 0);
+    client.confirm_with_signature(&a, &id, &0, &sig);
 
     let tx = client.get_transaction(&id);
     assert_eq!(tx.status, TxStatus::Ready);
@@ -1480,8 +1493,7 @@ fn test_confirm_with_signature_replay_fails() {
 
     let target = Address::generate(&env);
     let id0 = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
-    let sig = signing.sign(&signature_message(&pubkey.to_array(), id0, 0));
-    let sig_bytes = BytesN::from_array(&env, &sig.to_bytes());
+    let sig_bytes = sign_digest(&client, &signing, &a, id0, 0);
     client.confirm_with_signature(&a, &id0, &0, &sig_bytes);
 
     // Same signature with the consumed nonce on another tx must fail.
@@ -1500,8 +1512,8 @@ fn test_confirm_with_signature_bad_signature_traps() {
 
     let target = Address::generate(&env);
     let id = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
-    // Signed over a different tx id: verification must fail.
-    let bad = signing.sign(&signature_message(&pubkey.to_array(), id + 99, 0));
+    // Signed over the legacy (non-domain-separated) payload: v2 verification must fail.
+    let bad = signing.sign(&signature_message(&pubkey.to_array(), id, 0));
     let result =
         client.try_confirm_with_signature(&a, &id, &0, &BytesN::from_array(&env, &bad.to_bytes()));
     assert!(result.is_err());
@@ -1517,4 +1529,163 @@ fn test_confirm_with_signature_missing_pubkey_fails() {
     let result =
         client.try_confirm_with_signature(&a, &id, &0, &BytesN::from_array(&env, &[0u8; 64]));
     assert_eq!(result, Err(Ok(Error::MissingPubkey)));
+}
+
+// ── Cross-domain replay protection (issue #2313) ─────────────────────────────
+
+/// Two wallets with the same owner key and an identical pending transaction,
+/// so every field except the wallet's own domain matches.
+fn twin_wallets(env: &Env) -> (MultisigWalletClient<'static>, MultisigWalletClient<'static>, Address, SigningKey, u32) {
+    let owner = Address::generate(env);
+    let mut owners = Vec::new(env);
+    owners.push_back(owner.clone());
+    let (signing, pubkey) = test_keypair(env, 9);
+    let target = Address::generate(env);
+
+    let a = register(env);
+    let b = register(env);
+    for w in [&a, &b] {
+        w.initialize(&owners, &1, &0, &0);
+        w.set_owner_pubkey(&owner, &owner, &pubkey);
+    }
+    let id_a = a.submit_transaction(&owner, &target, &5, &str5(env), &0);
+    let id_b = b.submit_transaction(&owner, &target, &5, &str5(env), &0);
+    assert_eq!(id_a, id_b);
+    assert_eq!(a.get_owner_nonce(&owner), b.get_owner_nonce(&owner));
+    (a, b, owner, signing, id_a)
+}
+
+#[test]
+fn test_digest_is_bound_to_the_wallet_instance() {
+    let env = make_env();
+    let (a, b, owner, _, id) = twin_wallets(&env);
+    assert_ne!(a.signature_digest(&owner, &id, &0), b.signature_digest(&owner, &id, &0));
+}
+
+#[test]
+fn test_signature_for_one_wallet_does_not_validate_on_another() {
+    let env = make_env();
+    let (a, b, owner, signing, id) = twin_wallets(&env);
+
+    let sig_for_a = sign_digest(&a, &signing, &owner, id, 0);
+    // Replaying wallet A's signature set against wallet B must fail.
+    assert!(b.try_confirm_with_signature(&owner, &id, &0, &sig_for_a).is_err());
+    assert_eq!(b.get_transaction(&id).status, TxStatus::Pending);
+    assert_eq!(b.get_owner_nonce(&owner), 0);
+
+    // It is still valid on the wallet it was made for.
+    a.confirm_with_signature(&owner, &id, &0, &sig_for_a);
+    assert_eq!(a.get_transaction(&id).status, TxStatus::Ready);
+}
+
+#[test]
+fn test_digest_is_bound_to_the_network() {
+    let env = make_env();
+    let (client, owners) = init(&env, 1, 1, 0, 0);
+    let a = owners.get_unchecked(0);
+    let (_, pubkey) = test_keypair(&env, 7);
+    client.set_owner_pubkey(&a, &a, &pubkey);
+    let id = client.submit_transaction(&a, &Address::generate(&env), &0, &str5(&env), &0);
+
+    let on_first_network = client.signature_digest(&a, &id, &0);
+    env.ledger().with_mut(|l| l.network_id = [42u8; 32]);
+    assert_ne!(client.signature_digest(&a, &id, &0), on_first_network);
+}
+
+#[test]
+fn test_digest_binds_transaction_contents_and_version() {
+    let env = make_env();
+    let (client, owners) = init(&env, 1, 1, 0, 10);
+    let a = owners.get_unchecked(0);
+    let (_, pubkey) = test_keypair(&env, 7);
+    client.set_owner_pubkey(&a, &a, &pubkey);
+    let target = Address::generate(&env);
+    let id0 = client.submit_transaction(&a, &target, &1, &str5(&env), &0);
+    let id1 = client.submit_transaction(&a, &target, &2, &str5(&env), &0);
+    assert_ne!(client.signature_digest(&a, &id0, &0), client.signature_digest(&a, &id1, &0));
+    assert_eq!(DIGEST_VERSION, 2);
+}
+
+#[test]
+fn test_wallet_nonce_assigned_and_consumed_on_execution() {
+    let env = make_env();
+    let (client, owners) = init(&env, 1, 1, 0, 0);
+    let a = owners.get_unchecked(0);
+    let target = Address::generate(&env);
+    assert_eq!(client.get_wallet_nonce(), 0);
+    let id0 = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
+    let id1 = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
+    assert_eq!(client.get_transaction_nonce(&id0), 0);
+    assert_eq!(client.get_transaction_nonce(&id1), 1);
+    assert_eq!(client.get_wallet_nonce(), 2);
+
+    client.confirm_transaction(&a, &id0);
+    client.execute_transaction(&a, &id0);
+    assert_eq!(client.try_execute_transaction(&a, &id0), Err(Ok(Error::WrongStatus)));
+}
+
+#[test]
+fn test_legacy_signature_rejected_without_cutover() {
+    let env = make_env();
+    let (client, owners) = init(&env, 1, 1, 0, 0);
+    let a = owners.get_unchecked(0);
+    let (signing, pubkey) = test_keypair(&env, 7);
+    client.set_owner_pubkey(&a, &a, &pubkey);
+    let id = client.submit_transaction(&a, &Address::generate(&env), &0, &str5(&env), &0);
+    let sig = signing.sign(&signature_message(&pubkey.to_array(), id, 0));
+    let result = client.try_confirm_with_legacy_signature(&a, &id, &0, &BytesN::from_array(&env, &sig.to_bytes()));
+    assert_eq!(result, Err(Ok(Error::LegacySignatureRejected)));
+    assert_eq!(client.get_legacy_signature_cutover(), 0);
+}
+
+#[test]
+fn test_legacy_signature_accepted_only_before_cutover() {
+    let env = make_env();
+    let (client, owners) = init(&env, 2, 1, 0, 0);
+    let a = owners.get_unchecked(0);
+    let (signing, pubkey) = test_keypair(&env, 7);
+    client.set_owner_pubkey(&a, &a, &pubkey);
+    let target = Address::generate(&env);
+
+    let now = env.ledger().sequence();
+    client.set_legacy_signature_cutover(&a, &(now + 10));
+
+    let id0 = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
+    let sig0 = signing.sign(&signature_message(&pubkey.to_array(), id0, 0));
+    client.confirm_with_legacy_signature(&a, &id0, &0, &BytesN::from_array(&env, &sig0.to_bytes()));
+    assert_eq!(client.get_transaction(&id0).status, TxStatus::Ready);
+
+    env.ledger().with_mut(|l| l.sequence_number = now + 10);
+    let id1 = client.submit_transaction(&a, &target, &0, &str5(&env), &0);
+    let sig1 = signing.sign(&signature_message(&pubkey.to_array(), id1, 1));
+    let result = client.try_confirm_with_legacy_signature(&a, &id1, &1, &BytesN::from_array(&env, &sig1.to_bytes()));
+    assert_eq!(result, Err(Ok(Error::LegacySignatureRejected)));
+}
+
+#[test]
+fn test_legacy_cutover_must_be_future_and_is_final_once_passed() {
+    let env = make_env();
+    let (client, owners) = init(&env, 1, 1, 0, 0);
+    let a = owners.get_unchecked(0);
+    let now = env.ledger().sequence();
+    assert_eq!(client.try_set_legacy_signature_cutover(&a, &now), Err(Ok(Error::InvalidCutover)));
+
+    client.set_legacy_signature_cutover(&a, &(now + 5));
+    env.ledger().with_mut(|l| l.sequence_number = now + 5);
+    assert_eq!(
+        client.try_set_legacy_signature_cutover(&a, &(now + 100)),
+        Err(Ok(Error::InvalidCutover)),
+    );
+}
+
+#[test]
+fn test_legacy_cutover_non_owner_fails() {
+    let env = make_env();
+    let (client, _) = init(&env, 1, 1, 0, 0);
+    let stranger = Address::generate(&env);
+    let now = env.ledger().sequence();
+    assert_eq!(
+        client.try_set_legacy_signature_cutover(&stranger, &(now + 5)),
+        Err(Ok(Error::Unauthorized)),
+    );
 }

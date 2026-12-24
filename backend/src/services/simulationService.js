@@ -1,5 +1,6 @@
 import { xdr } from '@stellar/stellar-sdk';
 import sorobanRpcManager from './sorobanRpcManager.js';
+import redisService from './redisService.js';
 
 // +15% safety buffer applied to resource bounds so submissions are not rejected
 // for underestimating CPU / memory / storage requirements.
@@ -201,6 +202,133 @@ export function parseSimulationDiagnostics(rpcResult) {
   }
 
   return diagnostics;
+}
+
+// --- Fallback confidence & calibration --------------------------------
+//
+// This backend has no pre-existing per-operation fee-calibration mechanism
+// to extend (feeEngine.js only wraps Horizon's classic-fee-stats escalation,
+// unrelated to Soroban resource estimation), so this introduces a minimal
+// one scoped to this file. There is also no hook anywhere in this codebase
+// that records the real on-chain outcome of a submitted transaction against
+// its estimate, so "per-operation-type" calibration as the issue describes
+// isn't backed by any existing classification; this keeps one rolling
+// calibration record per network instead and documents the simplification
+// below rather than inventing an operation-type taxonomy nothing else uses.
+const CALIBRATION_REDIS_PREFIX = 'sim_calibration';
+const CALIBRATION_TTL_SECONDS = 60 * 60 * 24 * 7; // keep calibration for a week
+export const CALIBRATION_STALE_MS = 1000 * 60 * 60 * 6; // 6 hours
+const CALIBRATION_EWMA_ALPHA = 0.2;
+
+function calibrationKey(network) {
+  return `${CALIBRATION_REDIS_PREFIX}:${network}`;
+}
+
+/**
+ * Records the real fee a previously-estimated (fallback) transaction
+ * actually incurred, updating the rolling calibration factor and a
+ * conservative error bar for that network. Callers that confirm a
+ * fallback-estimated transaction on-chain should report the outcome here so
+ * later fallback estimates degrade gracefully instead of silently.
+ */
+export async function recordFallbackOutcome(network, predictedFee, actualFee) {
+  const predicted = Number(predictedFee);
+  const actual = Number(actualFee);
+  if (
+    !Number.isFinite(predicted) ||
+    predicted <= 0 ||
+    !Number.isFinite(actual) ||
+    actual < 0
+  ) {
+    return null;
+  }
+
+  const ratio = actual / predicted;
+  const existing = await getFallbackCalibration(network);
+  const prevFactor = existing?.factor ?? 1;
+  const prevErrorBar = existing?.errorBar ?? 0;
+  const factor = prevFactor + CALIBRATION_EWMA_ALPHA * (ratio - prevFactor);
+  const deviation = Math.abs(ratio - factor);
+  // Bias toward a conservative (p95-leaning) bound: jump immediately on a
+  // larger-than-seen deviation, decay slowly on agreement, so a single good
+  // run right after an incident doesn't erase the memory of how wrong the
+  // estimate just was.
+  const errorBar =
+    deviation > prevErrorBar ? deviation : prevErrorBar * 0.9 + deviation * 0.1;
+
+  const record = {
+    factor,
+    errorBar,
+    samples: (existing?.samples ?? 0) + 1,
+    updatedAt: Date.now(),
+  };
+
+  await redisService.set(
+    calibrationKey(network),
+    JSON.stringify(record),
+    CALIBRATION_TTL_SECONDS
+  );
+  return record;
+}
+
+export async function getFallbackCalibration(network) {
+  const raw = await redisService.get(calibrationKey(network));
+  if (!raw) return null;
+  try {
+    const record = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return record && typeof record.factor === 'number' ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Derives the confidence level, staleness, and acknowledgment requirement
+ * for an estimate. Never silently presents a fallback result as if it were
+ * a real simulation: a real RPC simulation is always `simulated`; a fallback
+ * estimate is `calibrated-fallback` only while backing calibration data is
+ * both present and fresh, and degrades to `heuristic` (with
+ * `requiresAcknowledgment: true`) the moment either condition fails.
+ */
+export function buildConfidence({ fallback, calibration, now = Date.now() }) {
+  if (!fallback) {
+    return {
+      level: 'simulated',
+      asOf: now,
+      ageMs: 0,
+      stale: false,
+      requiresAcknowledgment: false,
+    };
+  }
+
+  if (calibration) {
+    const ageMs = now - calibration.updatedAt;
+    const stale = ageMs > CALIBRATION_STALE_MS;
+    return {
+      level: stale ? 'heuristic' : 'calibrated-fallback',
+      asOf: calibration.updatedAt,
+      ageMs,
+      stale,
+      requiresAcknowledgment: stale,
+      ...(stale && {
+        requiresAcknowledgmentReason:
+          'Fee calibration data is older than the freshness tolerance; this fallback estimate is unverified against recent network conditions.',
+      }),
+      errorBar: calibration.errorBar,
+      calibrationFactor: calibration.factor,
+      calibrationSamples: calibration.samples,
+    };
+  }
+
+  return {
+    level: 'heuristic',
+    asOf: now,
+    ageMs: 0,
+    stale: true,
+    requiresAcknowledgment: true,
+    requiresAcknowledgmentReason:
+      'Soroban RPC simulation is unavailable and no calibration data exists for this network; this estimate is an unverified heuristic with no historical error bound.',
+  };
 }
 
 export function estimateFallback(xdrString) {
@@ -434,7 +562,10 @@ export function buildGasVisualizer(rpcResult, usage) {
   };
 }
 
-export function buildSimulationReport(rpcResult, { network, fallback }) {
+export function buildSimulationReport(
+  rpcResult,
+  { network, fallback, calibration = null }
+) {
   const parsedTxData = parseSorobanTransactionData(rpcResult.transactionData);
   const restorePreamble = parseRestorePreamble(rpcResult.restorePreamble);
   const usage = normalizeResourceUsage(rpcResult, parsedTxData);
@@ -445,14 +576,31 @@ export function buildSimulationReport(rpcResult, { network, fallback }) {
     restorePreamble
   );
   const resourceProfile = buildResourceProfile(usage);
+  const confidence = buildConfidence({ fallback: Boolean(fallback), calibration });
+
+  // Bound a fallback estimate by the observed calibration error bar so a
+  // known-bad heuristic doesn't understate the fee just because the math
+  // happens to produce a small number: widen the estimated total fee by the
+  // error bar's fraction when calibration data is actually backing it.
+  let estimatedTotalFee = fees.estimatedTotalFee;
+  if (fallback && calibration && confidence.level === 'calibrated-fallback') {
+    const boundedBig = BigInt(
+      Math.ceil(
+        Number(fees.estimatedTotalFee) * (1 + calibration.errorBar)
+      )
+    );
+    estimatedTotalFee = boundedBig.toString();
+    fees.estimatedTotalFee = estimatedTotalFee;
+  }
 
   return {
     network,
     fallback: Boolean(fallback),
+    confidence,
     parsedTransactionData: parsedTxData !== null,
     minResourceFee: fees.minResourceFee,
     refundableFee: fees.refundableFee,
-    estimatedTotalFee: fees.estimatedTotalFee,
+    estimatedTotalFee,
     cpuInstructions: usage.cpuInstructions,
     memoryBytes: usage.memoryBytes,
     ledgerReadBytes: usage.ledgerReadBytes,
@@ -502,5 +650,18 @@ export async function runSimulation(
     rpcResult = estimateFallback(xdrToSimulate);
     fallback = true;
   }
-  return buildSimulationReport(rpcResult, { network, fallback });
+
+  let calibration = null;
+  if (fallback) {
+    try {
+      calibration = await getFallbackCalibration(network);
+    } catch {
+      // Calibration lookup is best-effort: a Redis outage degrades the
+      // confidence level to plain `heuristic` rather than failing the
+      // estimate request outright.
+      calibration = null;
+    }
+  }
+
+  return buildSimulationReport(rpcResult, { network, fallback, calibration });
 }

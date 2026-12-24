@@ -3,6 +3,7 @@
 
 import { deployContract } from '../services/deployService.js';
 import { getWss } from '../websocket.js';
+import { withJobSpan } from '../utils/tracing.js';
 
 import {
   JobError,
@@ -32,6 +33,12 @@ function trySendWsMessage(payload) {
  * Runs in a dedicated BullMQ worker process (issue #1333).
  */
 export default async function deploymentProcessor(job) {
+  return withJobSpan(job, 'bullmq.deployment', async () => {
+    return processDeploymentJob(job);
+  });
+}
+
+async function processDeploymentJob(job) {
   const startTime = Date.now();
   console.log(
     `[Deployment Worker] Processing job ${job.id} (Attempt ${job.attemptsMade + 1})`

@@ -18,6 +18,15 @@ pub enum Error {
     ZeroAmount = 12,
 }
 
+/// A (ledger sequence, ledger timestamp) observation used to bound how far
+/// the effective vesting clock may run ahead of ledger progress (#2315).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimeSample {
+    pub sequence: u32,
+    pub timestamp: u64,
+}
+
 /// Vesting schedule type
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +35,10 @@ pub enum VestingType {
     Linear,
     /// Milestone: tokens unlock when admin approves each milestone
     Milestone,
+    /// Linear over ledger sequence numbers (#2315). For this type the
+    /// `cliff_timestamp`, `start_timestamp` and `end_timestamp` fields hold
+    /// ledger sequence numbers, which are exact and consensus-agreed.
+    LinearLedger,
 }
 
 #[contracttype]

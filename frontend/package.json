@@ -12,7 +12,8 @@
     "test:hooks": "jest src/__tests__/hooks --no-coverage",
     "test:theme": "node ../node_modules/jest/bin/jest.js --runInBand src/__tests__/theme src/__tests__/components/ThemeSwitcher.test.tsx",
     "test:node": "node --experimental-strip-types --test src/__tests__/*/*.node.test.ts",
-    "test:all": "npm test && npm run test:node"
+    "test:all": "npm test && npm run test:node",
+    "bundle:check": "node scripts/check-bundle-budget.mjs"
   },
   "dependencies": {
     "@apollo/client": "^4.1.9",
@@ -42,6 +43,7 @@
     "monaco-vim": "^0.4.4",
     "next": "^16.3.0",
     "optimism": "^0.18.1",
+    "qrcode": "^1.5.3",
     "react": "19.2.8",
     "react-chartjs-2": "^5.3.1",
     "react-dom": "19.2.8",
@@ -62,6 +64,7 @@
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^20",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "babel-jest": "^29.7.0",

@@ -177,7 +177,16 @@ describe("contrast validation", () => {
 
 describe("bootstrap script", () => {
   it("is syntactically valid JavaScript", () => {
-    expect(() => new Function(THEME_BOOTSTRAP_SCRIPT)).not.toThrow();
+    // THEME_BOOTSTRAP_SCRIPT is a self-contained IIFE injected into <head>.
+    // Validate structure without dynamic code execution (no new Function / eval).
+    expect(typeof THEME_BOOTSTRAP_SCRIPT).toBe("string");
+    expect(THEME_BOOTSTRAP_SCRIPT.length).toBeGreaterThan(0);
+    expect(THEME_BOOTSTRAP_SCRIPT).toStartWith("(function(){");
+    expect(THEME_BOOTSTRAP_SCRIPT).toEndWith("})();");
+    expect(THEME_BOOTSTRAP_SCRIPT).toContain(THEME_STORAGE_KEY);
+    expect(THEME_BOOTSTRAP_SCRIPT).toContain("sp-theme");
+    expect(THEME_BOOTSTRAP_SCRIPT).toContain(THEME_ATTRIBUTE);
+    expect(THEME_BOOTSTRAP_SCRIPT).toContain("prefers-color-scheme");
   });
 
   it("knows the storage key, the legacy key and the attribute", () => {

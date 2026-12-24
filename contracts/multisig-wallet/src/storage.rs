@@ -207,3 +207,58 @@ pub fn remove_owner_nonce(env: &Env, owner: &Address) {
         .persistent()
         .remove(&DataKey::OwnerNonce(owner.clone()));
 }
+
+// ── Replay protection (#2313) ─────────────────────────────────────────────────
+
+/// Take the next wallet nonce (starting at 0).
+pub fn next_wallet_nonce(env: &Env) -> u64 {
+    let nonce: u64 = env
+        .storage()
+        .instance()
+        .get(&InstanceKey::WalletNonce)
+        .unwrap_or(0);
+    env.storage()
+        .instance()
+        .set(&InstanceKey::WalletNonce, &(nonce + 1));
+    nonce
+}
+
+pub fn get_wallet_nonce(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&InstanceKey::WalletNonce)
+        .unwrap_or(0)
+}
+
+pub fn set_tx_nonce(env: &Env, tx_id: u32, nonce: u64) {
+    env.storage().persistent().set(&DataKey::TxNonce(tx_id), &nonce);
+}
+
+/// Wallet nonce of a transaction. Transactions created before nonces existed
+/// fall back to their id, which is equally unique within the wallet.
+pub fn get_tx_nonce(env: &Env, tx_id: u32) -> u64 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TxNonce(tx_id))
+        .unwrap_or(tx_id as u64)
+}
+
+pub fn is_nonce_consumed(env: &Env, nonce: u64) -> bool {
+    env.storage().persistent().has(&DataKey::NonceConsumed(nonce))
+}
+
+pub fn consume_nonce(env: &Env, nonce: u64) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::NonceConsumed(nonce), &true);
+}
+
+pub fn get_legacy_sig_cutover(env: &Env) -> Option<u32> {
+    env.storage().instance().get(&InstanceKey::LegacySigCutover)
+}
+
+pub fn set_legacy_sig_cutover(env: &Env, ledger: u32) {
+    env.storage()
+        .instance()
+        .set(&InstanceKey::LegacySigCutover, &ledger);
+}
