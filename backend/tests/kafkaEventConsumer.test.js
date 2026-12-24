@@ -1,4 +1,4 @@
-﻿import initSqlJs from 'sql.js';
+import initSqlJs from 'sql.js';
 import { nativeToScVal } from '@stellar/stellar-sdk';
 
 import {
