@@ -35,7 +35,7 @@ import {
 } from "@/lib/shortcuts/platform";
 import { PRESET_LABELS } from "@/lib/shortcuts/presets";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
-
+import { useModalAccessibility } from "@/accessibility/useModalAccessibility";
 export interface KeyboardShortcutsModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -82,18 +82,21 @@ export function KeyboardShortcutsModal({
 
   const modalRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-
+  useModalAccessibility(modalRef, isOpen, onClose);
   // Focus search input when opening
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => {
-        searchInputRef.current?.focus();
-      }, 50);
-      setRecordingId(null);
-      setConflictWarning(null);
-      setSuccessNotice(null);
-    }
-  }, [isOpen]);
+  if (!isOpen) return;
+
+  const timeoutId = window.setTimeout(() => {
+    searchInputRef.current?.focus();
+  }, 50);
+
+  setRecordingId(null);
+  setConflictWarning(null);
+  setSuccessNotice(null);
+
+  return () => window.clearTimeout(timeoutId);
+}, [isOpen]);
 
   // Handle keydown while recording or closing with Escape
   useEffect(() => {

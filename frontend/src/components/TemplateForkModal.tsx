@@ -11,7 +11,6 @@ import {
   GitFork,
   ArrowRight,
   Layers,
-  CheckCircle2,
 } from "lucide-react";
 import {
   forkTemplate,
@@ -19,6 +18,7 @@ import {
   ForkTemplateResult,
 } from "@/services/templateService";
 import type { Template } from "@/lib/templates";
+import { useModalAccessibility } from "@/accessibility/useModalAccessibility";
 
 export interface TemplateForkModalProps {
   template: Template | null;
@@ -39,9 +39,11 @@ export default function TemplateForkModal({
   const [projectName, setProjectName] = useState("");
   const [autoBackup, setAutoBackup] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [announcement, setAnnouncement] = useState("");
 
   const modalRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  useModalAccessibility(modalRef, isOpen, onClose);
 
   useEffect(() => {
     if (template) {
@@ -51,23 +53,14 @@ export default function TemplateForkModal({
     }
   }, [template]);
 
-  // Handle escape key
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    closeBtnRef.current?.focus();
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
-
   if (!isOpen || !template) return null;
 
   const handleConfirmFork = () => {
+    if (isSubmitting) return;
+
     setIsSubmitting(true);
+    setAnnouncement("Preparing template fork. Please wait.");
+
     try {
       const options: ForkTemplateOptions = {
         template: {
@@ -77,21 +70,27 @@ export default function TemplateForkModal({
         },
         target: forkMode,
         newProjectName: projectName.trim(),
-        autoBackup: autoBackup,
+        autoBackup,
       };
 
       const result = forkTemplate(options);
+
+      setAnnouncement("Template fork completed successfully.");
       onForkComplete?.(result);
 
       if (typeof window !== "undefined") {
         window.location.href = result.targetUrl;
       }
-    } finally {
+    } catch (error) {
+      setAnnouncement(
+        error instanceof Error
+          ? `Template fork failed: ${error.message}`
+          : "Template fork failed. Please try again."
+      );
       setIsSubmitting(false);
-      onClose();
     }
   };
-
+     
   return (
     <div
       role="dialog"
@@ -173,137 +172,150 @@ export default function TemplateForkModal({
               </p>
             </div>
           </div>
-
-          {/* Fork Destination Selection */}
+              {/* Fork Destination Selection */}
           <div className="space-y-3">
-            <label className="text-xs font-bold text-slate-300 uppercase tracking-wider">
-              Choose Destination
-            </label>
+            <fieldset className="space-y-3">
+              <legend className="text-xs font-bold text-slate-200 uppercase tracking-wider">
+                Choose Destination
+              </legend>
 
-            <div className="space-y-2.5">
-              {/* Option 1: New Project Namespace (Recommended) */}
-              <div
-                onClick={() => setForkMode("new_project")}
-                data-testid="option-new-project"
-                className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                  forkMode === "new_project"
-                    ? "bg-violet-500/10 border-violet-500/40 shadow-sm"
-                    : "bg-slate-950/40 border-white/5 hover:border-white/10"
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <input
-                    type="radio"
-                    name="fork_destination"
-                    id="fork-destination-new"
-                    checked={forkMode === "new_project"}
-                    onChange={() => setForkMode("new_project")}
-                    className="mt-1 text-violet-600 focus:ring-violet-500"
-                  />
-                  <div className="flex-1 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label
-                        htmlFor="fork-destination-new"
-                        className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
-                      >
-                        <FolderPlus size={14} className="text-violet-400" />
-                        Fork into New Project Namespace
-                      </label>
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        Recommended · Safe
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      Creates an isolated workspace namespace with its own storage key.
-                      Your current contract and active editor buffers remain completely untouched.
-                    </p>
+              <div className="space-y-2.5">
+                {/* Option 1: New Project Namespace */}
+                <div
+                  data-testid="option-new-project"
+                  className={`p-4 rounded-xl border transition-all ${
+                    forkMode === "new_project"
+                      ? "bg-violet-500/10 border-violet-500/40 shadow-sm"
+                      : "bg-slate-950/40 border-white/5 hover:border-white/10"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="radio"
+                      name="fork_destination"
+                      id="fork-destination-new"
+                      checked={forkMode === "new_project"}
+                      onChange={() => setForkMode("new_project")}
+                      className="mt-1 text-violet-600 focus:ring-violet-500"
+                    />
 
-                    {forkMode === "new_project" && (
-                      <div className="pt-2">
+                    <div className="flex-1 space-y-2">
+                      <div className="flex items-center justify-between">
                         <label
-                          htmlFor="project-name-input"
-                          className="block text-[10px] font-bold text-slate-400 uppercase mb-1"
+                          htmlFor="fork-destination-new"
+                          className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
                         >
-                          Project Name
+                          <FolderPlus size={14} aria-hidden="true" />
+                          Fork into New Project Namespace
                         </label>
-                        <input
-                          id="project-name-input"
-                          type="text"
-                          data-testid="project-name-input"
-                          value={projectName}
-                          onChange={(e) => setProjectName(e.target.value)}
-                          placeholder="e.g. my-awesome-contract"
-                          className="w-full bg-slate-950 rounded-lg border border-white/10 px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-violet-500 transition"
-                        />
+
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                          Recommended · Safe
+                        </span>
                       </div>
-                    )}
+
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Creates an isolated workspace namespace with its own storage key.
+                        Your current contract and active editor buffers remain completely untouched.
+                      </p>
+
+                      {forkMode === "new_project" && (
+                        <div className="pt-2">
+                          <label
+                            htmlFor="project-name-input"
+                            className="block text-[10px] font-bold text-slate-300 uppercase mb-1"
+                          >
+                            Project Name
+                          </label>
+
+                          <input
+                            id="project-name-input"
+                            type="text"
+                            data-testid="project-name-input"
+                            value={projectName}
+                            onChange={(e) => setProjectName(e.target.value)}
+                            placeholder="e.g. my-awesome-contract"
+                            className="w-full bg-slate-950 rounded-lg border border-white/10 px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-violet-500 focus:ring-2 focus:ring-violet-500 transition"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Option 2: Replace Active Workspace */}
+                <div
+                  data-testid="option-replace-current"
+                  className={`p-4 rounded-xl border transition-all ${
+                    forkMode === "replace_current"
+                      ? "bg-rose-500/10 border-rose-500/40 shadow-sm"
+                      : "bg-slate-950/40 border-white/5 hover:border-white/10"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      type="radio"
+                      name="fork_destination"
+                      id="fork-destination-replace"
+                      checked={forkMode === "replace_current"}
+                      onChange={() => setForkMode("replace_current")}
+                      className="mt-1 text-rose-600 focus:ring-rose-500"
+                    />
+
+                    <div className="flex-1 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="fork-destination-replace"
+                          className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
+                        >
+                          <RefreshCw size={14} aria-hidden="true" />
+                          Replace Current Workspace Code
+                        </label>
+
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                         Overwrites Editor
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-slate-300 leading-relaxed">
+                        Directly loads template code into the active editor buffer, replacing any existing code.
+                      </p>
+
+                      {forkMode === "replace_current" && (
+                        <div className="pt-2 flex items-center gap-2">
+                          <input
+                            id="auto-backup-checkbox"
+                            type="checkbox"
+                            data-testid="auto-backup-checkbox"
+                            checked={autoBackup}
+                            onChange={(e) => setAutoBackup(e.target.checked)}
+                            className="rounded text-violet-600 focus:ring-violet-500"
+                            />
+
+                          <label
+                            htmlFor="auto-backup-checkbox"
+                            className="text-[11px] text-slate-300 cursor-pointer flex items-center gap-1.5"
+                          >
+                            <Shield size={12} aria-hidden="true" />
+                            Automatically snapshot current code to Workspace Backups
+                          </label>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
-
-              {/* Option 2: Replace Active Workspace */}
-              <div
-                onClick={() => setForkMode("replace_current")}
-                data-testid="option-replace-current"
-                className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                  forkMode === "replace_current"
-                    ? "bg-rose-500/10 border-rose-500/40 shadow-sm"
-                    : "bg-slate-950/40 border-white/5 hover:border-white/10"
-                }`}
-              >
-                <div className="flex items-start gap-3">
-                  <input
-                    type="radio"
-                    name="fork_destination"
-                    id="fork-destination-replace"
-                    checked={forkMode === "replace_current"}
-                    onChange={() => setForkMode("replace_current")}
-                    className="mt-1 text-rose-600 focus:ring-rose-500"
-                  />
-                  <div className="flex-1 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label
-                        htmlFor="fork-destination-replace"
-                        className="text-xs font-bold text-white flex items-center gap-2 cursor-pointer"
-                      >
-                        <RefreshCw size={14} className="text-rose-400" />
-                        Replace Current Workspace Code
-                      </label>
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                        Overwrites Editor
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
-                      Directly loads template code into the active editor buffer, replacing
-                      any existing code.
-                    </p>
-
-                    {forkMode === "replace_current" && (
-                      <div className="pt-2 flex items-center gap-2">
-                        <input
-                          id="auto-backup-checkbox"
-                          type="checkbox"
-                          data-testid="auto-backup-checkbox"
-                          checked={autoBackup}
-                          onChange={(e) => setAutoBackup(e.target.checked)}
-                          className="rounded text-violet-600 focus:ring-violet-500"
-                        />
-                        <label
-                          htmlFor="auto-backup-checkbox"
-                          className="text-[11px] text-slate-300 cursor-pointer flex items-center gap-1.5"
-                        >
-                          <Shield size={12} className="text-emerald-400" />
-                          Automatically snapshot current code to Workspace Backups
-                        </label>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
+            </fieldset>
           </div>
-        </div>
-
+        <div
+  role="status"
+  aria-live="polite"
+  aria-atomic="true"
+  className="sr-only"
+>
+  {announcement}
+</div>
+</div>
         {/* Footer */}
         <div className="p-4 border-t border-white/10 bg-slate-950/60 flex items-center justify-end gap-3">
           <button
@@ -316,11 +328,12 @@ export default function TemplateForkModal({
           <button
             type="button"
             data-testid="confirm-fork-button"
+            aria-busy={isSubmitting}
             disabled={isSubmitting || (forkMode === "new_project" && !projectName.trim())}
             onClick={handleConfirmFork}
             className="flex items-center gap-2 px-5 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold transition disabled:opacity-50"
           >
-            <span>Confirm & Open in IDE</span>
+            <span>{isSubmitting ? "Preparing Fork..." : "Confirm & Open in IDE"}</span>
             <ArrowRight size={14} />
           </button>
         </div>

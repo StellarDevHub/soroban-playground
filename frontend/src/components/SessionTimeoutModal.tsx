@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useRef } from 'react';
-import { Clock, ShieldAlert, CheckCircle, RefreshCw, LogOut } from 'lucide-react';
+import { useModalAccessibility } from '@/accessibility/useModalAccessibility';
+import { ShieldAlert, CheckCircle, RefreshCw, LogOut } from 'lucide-react';
 
 export interface SessionTimeoutModalProps {
   isOpen: boolean;
@@ -20,7 +21,7 @@ export default function SessionTimeoutModal({
 }: SessionTimeoutModalProps) {
   const modalRef = useRef<HTMLDivElement>(null);
   const primaryButtonRef = useRef<HTMLButtonElement>(null);
-
+  useModalAccessibility(modalRef, isOpen, onExtend);
   // Auto-focus primary button on open
   useEffect(() => {
     if (isOpen) {
@@ -30,19 +31,22 @@ export default function SessionTimeoutModal({
 
   // Trap focus & handle keyboard escape
   useEffect(() => {
-    if (!isOpen) return;
+  if (!isOpen) return;
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        // Safe default: extend session on escape
-        void onExtend();
-      }
-    };
+  const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      void onExtend();
+    }
+  };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onExtend]);
+  window.addEventListener("keydown", handleKeyDown, true);
 
+  return () => {
+    window.removeEventListener("keydown", handleKeyDown, true);
+  };
+}, [isOpen, onExtend]);
   if (!isOpen) return null;
 
   const minutes = Math.floor(secondsRemaining / 60);
@@ -78,10 +82,16 @@ export default function SessionTimeoutModal({
         {/* Description & Countdown */}
         <div id="session-timeout-desc" className="space-y-3">
           <p className="text-sm text-slate-300">
-            Your JWT authentication token will expire in{' '}
-            <strong className="text-amber-300 font-mono text-base">{formattedTime}</strong>. To
-            prevent HTTP 401 unauthorized errors and safeguard unsaved contract code, please extend
-            your session.
+            Your JWT authentication token will expire in{" "}
+            <strong
+             className="text-amber-200 font-mono text-base"
+             role="timer"
+             aria-live="off"
+            >
+             {formattedTime}
+            </strong>
+           . To prevent HTTP 401 unauthorized errors and safeguard unsaved contract
+           code, please extend your session.
           </p>
 
           {/* Progress bar */}
