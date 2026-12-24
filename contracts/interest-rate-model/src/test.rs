@@ -247,7 +247,7 @@ fn test_exponential_rate_lower_than_linear_below_full_utilization() {
     let lin_id = env.register_contract(None, InterestRateModel);
     let lin = InterestRateModelClient::new(&env, &lin_id);
     let admin_l = Address::generate(&env);
-    lin.initialize(&admin_l, &0u32, &5000u32, &100_000u32, &CurveType::Linear);
+    lin.initialize(&admin_l, &0u32, &5000u32, &10_000u32, &CurveType::Linear);
 
     let exp_id = env.register_contract(None, InterestRateModel);
     let exp = InterestRateModelClient::new(&env, &exp_id);
@@ -256,7 +256,7 @@ fn test_exponential_rate_lower_than_linear_below_full_utilization() {
         &admin_e,
         &0u32,
         &5000u32,
-        &100_000u32,
+        &10_000u32,
         &CurveType::Exponential,
     );
 
@@ -266,6 +266,25 @@ fn test_exponential_rate_lower_than_linear_below_full_utilization() {
     assert_eq!(rl.current_rate_bps, 2500);
     assert_eq!(re.current_rate_bps, 1250);
     assert!(rl.current_rate_bps > re.current_rate_bps);
+}
+
+#[test]
+fn test_two_kink_curve_boundaries_and_cap() {
+    let (env, admin, client) = setup();
+    client.initialize_two_kink(
+        &admin,
+        &200u32,
+        &8_000u32,
+        &1_000u32,
+        &4_000u32,
+        &10_000u32,
+    );
+
+    assert_eq!(client.get_borrow_rate(&0u32), 200);
+    assert_eq!(client.get_borrow_rate(&8_000u32), 1_000);
+    assert_eq!(client.get_borrow_rate(&10_000u32), 5_200);
+    assert_eq!(client.get_borrow_rate(&9_000u32), 3_200);
+    assert!(client.try_get_borrow_rate(&10_001u32).is_err());
 }
 
 // ── RateQuery — projected field ───────────────────────────────────────────────
@@ -564,7 +583,7 @@ fn test_timelocked_config_apply_only_after_delay() {
     env.ledger().with_mut(|l| l.timestamp = 1_000);
     client.initialize(&admin, &500u32, &2_000u32, &10_000u32, &CurveType::Linear);
 
-    let eta = client.propose_config(&admin, &600u32, &2_100u32, &10_100u32, &CurveType::Linear);
+    let eta = client.propose_config(&admin, &600u32, &2_100u32, &9_900u32, &CurveType::Linear);
     assert_eq!(eta, 1_000 + PARAM_TIMELOCK_SECS);
 
     // Cannot apply before delay
@@ -581,7 +600,7 @@ fn test_timelocked_config_apply_only_after_delay() {
     let applied = client.apply_config(&admin);
     assert_eq!(applied.base_rate_bps, 600);
     assert_eq!(applied.multiplier_bps, 2_100);
-    assert_eq!(applied.max_rate_bps, 10_100);
+    assert_eq!(applied.max_rate_bps, 9_900);
 
     let cfg = client.get_config().unwrap();
     assert_eq!(cfg.base_rate_bps, 600);

@@ -9,7 +9,10 @@ mod proptest;
 #[cfg(test)]
 mod test;
 
-use crate::math::{compute_exponential_rate, compute_linear_rate, compute_utilization_bps};
+use crate::math::{
+    compute_exponential_rate, compute_linear_rate, compute_two_kink_rate,
+    compute_utilization_bps,
+};
 use crate::storage::{
     add_snapshot, clear_pending_config, get_admin, get_config, get_last_update, get_pending_config,
     set_admin, set_config, set_last_update, set_pending_config, set_tiers,
@@ -26,7 +29,7 @@ pub const MAX_BASE_RATE_BPS: u32 = 2_000; // 20%
 pub const MIN_MULTIPLIER_BPS: u32 = 100;
 pub const MAX_MULTIPLIER_BPS: u32 = 50_000; // 500%
 pub const MIN_MAX_RATE_BPS: u32 = 100;
-pub const MAX_MAX_RATE_BPS: u32 = 20_000; // 200%
+pub const MAX_MAX_RATE_BPS: u32 = 10_000; // 100%
 
 /// Maximum per-tuning delta for any rate parameter (bps).
 pub const MAX_DELTA_BPS: u32 = 500; // 5%
@@ -53,12 +56,44 @@ impl InterestRateModel {
             multiplier_bps,
             max_rate_bps,
             curve_type: curve,
+            optimal_utilization_bps: 0,
+            slope_2_bps: 0,
         };
         Self::validate_config_bounds(&config).expect("Invalid config bounds");
         set_admin(&env, &admin);
         set_config(&env, &config);
         storage::set_initialized(&env);
         set_last_update(&env, env.ledger().timestamp());
+    }
+
+    /// Initialise the standard two-kink variable-borrow-rate model.
+    pub fn initialize_two_kink(
+        env: Env,
+        admin: Address,
+        base_rate_bps: u32,
+        optimal_utilization_bps: u32,
+        slope_1_bps: u32,
+        slope_2_bps: u32,
+        max_rate_bps: u32,
+    ) -> Result<(), Error> {
+        if storage::is_initialized(&env) {
+            return Err(Error::AlreadyInitialized);
+        }
+        admin.require_auth();
+        let config = InterestRateConfig {
+            base_rate_bps,
+            multiplier_bps: slope_1_bps,
+            max_rate_bps,
+            curve_type: CurveType::TwoKink,
+            optimal_utilization_bps,
+            slope_2_bps,
+        };
+        Self::validate_config_bounds(&config)?;
+        set_admin(&env, &admin);
+        set_config(&env, &config);
+        storage::set_initialized(&env);
+        set_last_update(&env, env.ledger().timestamp());
+        Ok(())
     }
 
     pub fn compute_rate(
@@ -73,17 +108,30 @@ impl InterestRateModel {
         // of panicking or silently wrapping.
         let utilization_bps = compute_utilization_bps(borrowed, total_available)?;
 
+        let curve_utilization_bps = if config.curve_type == CurveType::TwoKink {
+            utilization_bps.min(10_000)
+        } else {
+            utilization_bps
+        };
         let current_rate = match config.curve_type {
             CurveType::Linear => compute_linear_rate(
                 config.base_rate_bps,
                 config.multiplier_bps,
-                utilization_bps,
+                curve_utilization_bps,
                 config.max_rate_bps,
             )?,
             CurveType::Exponential => compute_exponential_rate(
                 config.base_rate_bps,
                 config.multiplier_bps,
                 utilization_bps,
+                config.max_rate_bps,
+            )?,
+            CurveType::TwoKink => compute_two_kink_rate(
+                config.base_rate_bps,
+                config.optimal_utilization_bps,
+                config.multiplier_bps,
+                config.slope_2_bps,
+                curve_utilization_bps,
                 config.max_rate_bps,
             )?,
         };
@@ -104,6 +152,36 @@ impl InterestRateModel {
             utilization_bps,
             projected_rate_bps: projected,
         })
+    }
+
+    /// Return the borrow APY for an explicit utilization value.
+    pub fn get_borrow_rate(env: Env, utilization_bps: u32) -> Result<u32, Error> {
+        let config = get_config(&env).ok_or(Error::NotInitialized)?;
+        if utilization_bps > 10_000 {
+            return Err(Error::InvalidUtilization);
+        }
+        match config.curve_type {
+            CurveType::Linear => compute_linear_rate(
+                config.base_rate_bps,
+                config.multiplier_bps,
+                utilization_bps,
+                config.max_rate_bps,
+            ),
+            CurveType::Exponential => compute_exponential_rate(
+                config.base_rate_bps,
+                config.multiplier_bps,
+                utilization_bps,
+                config.max_rate_bps,
+            ),
+            CurveType::TwoKink => compute_two_kink_rate(
+                config.base_rate_bps,
+                config.optimal_utilization_bps,
+                config.multiplier_bps,
+                config.slope_2_bps,
+                utilization_bps,
+                config.max_rate_bps,
+            ),
+        }
     }
 
     /// Propose a new rate configuration. Enforces bounds and max delta limits,
@@ -128,6 +206,8 @@ impl InterestRateModel {
             multiplier_bps,
             max_rate_bps,
             curve_type: curve,
+            optimal_utilization_bps: 0,
+            slope_2_bps: 0,
         };
 
         Self::validate_config_bounds(&new_config)?;
@@ -259,6 +339,15 @@ impl InterestRateModel {
         }
         if config.base_rate_bps > config.max_rate_bps {
             return Err(Error::ParamOutOfBounds);
+        }
+        if config.curve_type == CurveType::TwoKink {
+            if config.optimal_utilization_bps == 0
+                || config.optimal_utilization_bps >= 10_000
+                || config.slope_2_bps == 0
+                || config.slope_2_bps > MAX_MULTIPLIER_BPS
+            {
+                return Err(Error::ParamOutOfBounds);
+            }
         }
         Ok(())
     }

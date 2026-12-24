@@ -47,6 +47,7 @@ fn force_position(
                 borrowed,
                 last_updated: env.ledger().timestamp(),
                 credit_score: 0,
+                borrow_index: 1_000_000_000_000_000_000,
             },
         );
         crate::storage::set_total_deposited(
@@ -333,6 +334,7 @@ fn setup_position(
                 borrowed,
                 last_updated: env.ledger().timestamp(),
                 credit_score: 0,
+                borrow_index: 1_000_000_000_000_000_000,
             },
         );
         set_total_deposited(env, get_total_deposited(env) + deposited);
@@ -444,6 +446,34 @@ fn test_stats_interest_rate_calculation() {
     let stats = client.get_stats();
     // Utilisation = 500 / 1000 = 50 % → 5000 bps.
     assert_eq!(stats.interest_rate, 5_000);
+}
+
+#[test]
+fn test_compounding_indices_accrue_per_second() {
+    let (env, admin, client) = setup();
+    let user = Address::generate(&env);
+    client.set_interest_rate_model(&admin, &1_000u32, &8_000u32, &0u32, &1u32, &10_000u32);
+    client.deposit(&user, &1_000);
+    client.borrow(&user, &500);
+
+    env.ledger().with_mut(|l| l.timestamp += 31_536_000);
+    let indices = client.accrue_interest();
+    assert_eq!(indices.borrow_index, 1_100_000_000_000_000_000);
+    assert_eq!(indices.liquidity_index, 1_050_000_000_000_000_000);
+}
+
+#[test]
+fn test_interest_rate_model_rejects_above_100_percent_apy() {
+    let (_env, admin, client) = setup();
+    let result = client.try_set_interest_rate_model(
+        &admin,
+        &1_000u32,
+        &8_000u32,
+        &1_000u32,
+        &4_000u32,
+        &10_001u32,
+    );
+    assert!(result.is_err());
 }
 
 #[test]

@@ -33,6 +33,8 @@ pub enum CurveType {
     Linear,
     /// Exponential: rate grows faster at higher utilization
     Exponential,
+    /// Two-kink: linear before optimal utilization, steeper after it
+    TwoKink,
 }
 
 /// Current pool utilization metrics: (borrowed, total_available)
@@ -55,6 +57,10 @@ pub struct InterestRateConfig {
     pub max_rate_bps: u32,
     /// Curve type for rate calculation
     pub curve_type: CurveType,
+    /// Utilization at which the second slope begins (basis points)
+    pub optimal_utilization_bps: u32,
+    /// Rate increase per basis point above optimal utilization
+    pub slope_2_bps: u32,
 }
 
 /// Pending config change awaiting timelock expiry.

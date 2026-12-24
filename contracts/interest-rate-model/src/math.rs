@@ -84,3 +84,61 @@ pub fn compute_exponential_rate(
         rate as u32
     })
 }
+
+/// Apply the standard two-kink variable-borrow-rate equation.
+///
+/// At or below optimal utilization:
+/// `rate = base + utilization * slope_1 / 10000`
+///
+/// Above optimal utilization:
+/// `rate = base + slope_1 + (utilization - optimal) * slope_2 /
+/// (10000 - optimal)`
+///
+/// The result is capped at `max_rate_bps`.
+pub fn compute_two_kink_rate(
+    base_rate_bps: u32,
+    optimal_utilization_bps: u32,
+    slope_1_bps: u32,
+    slope_2_bps: u32,
+    utilization_bps: u32,
+    max_rate_bps: u32,
+) -> Result<u32, Error> {
+    if optimal_utilization_bps == 0
+        || optimal_utilization_bps >= BPS as u32
+        || utilization_bps > BPS as u32
+    {
+        return Err(Error::InvalidUtilization);
+    }
+
+    let base = base_rate_bps as u128;
+    let rate = if utilization_bps <= optimal_utilization_bps {
+        let scaled = (utilization_bps as u128)
+            .checked_mul(slope_1_bps as u128)
+            .ok_or(Error::Overflow)?
+            .checked_div(BPS)
+            .ok_or(Error::DivisionByZero)?;
+        base.checked_add(scaled).ok_or(Error::Overflow)?
+    } else {
+        let remaining = (BPS as u32)
+            .checked_sub(optimal_utilization_bps)
+            .ok_or(Error::InvalidUtilization)?;
+        let excess = utilization_bps
+            .checked_sub(optimal_utilization_bps)
+            .ok_or(Error::InvalidUtilization)?;
+        let scaled = (excess as u128)
+            .checked_mul(slope_2_bps as u128)
+            .ok_or(Error::Overflow)?
+            .checked_div(remaining as u128)
+            .ok_or(Error::DivisionByZero)?;
+        base
+            .checked_add(slope_1_bps as u128)
+            .and_then(|v| v.checked_add(scaled))
+            .ok_or(Error::Overflow)?
+    };
+
+    Ok(if rate > max_rate_bps as u128 {
+        max_rate_bps
+    } else {
+        rate as u32
+    })
+}

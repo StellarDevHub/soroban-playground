@@ -9,7 +9,10 @@
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
-use crate::math::{compute_exponential_rate, compute_linear_rate, compute_utilization_bps};
+use crate::math::{
+    compute_exponential_rate, compute_linear_rate, compute_two_kink_rate,
+    compute_utilization_bps,
+};
 use crate::types::Error;
 
 fn default_config() -> ProptestConfig {
@@ -119,6 +122,25 @@ proptest! {
         let result = compute_utilization_bps(borrowed, total);
         prop_assert!(result.is_err());
         prop_assert_eq!(result, Err(Error::Overflow));
+    }
+
+    /// The two-kink curve is monotonic and always capped at 100% APY.
+    #[test]
+    fn two_kink_rate_monotonic_and_capped(
+        base in 0u32..5_000u32,
+        optimal in 1u32..9_999u32,
+        slope1 in 0u32..10_000u32,
+        slope2 in 0u32..10_000u32,
+        u1 in 0u32..10_000u32,
+        u2 in 0u32..10_000u32,
+    ) {
+        let r1 = compute_two_kink_rate(base, optimal, slope1, slope2, u1, 10_000).unwrap();
+        let r2 = compute_two_kink_rate(base, optimal, slope1, slope2, u2, 10_000).unwrap();
+        prop_assert!(r1 <= 10_000);
+        prop_assert!(r2 <= 10_000);
+        if u2 >= u1 {
+            prop_assert!(r2 >= r1);
+        }
     }
 }
 

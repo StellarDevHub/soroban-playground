@@ -24,10 +24,11 @@ mod types;
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env};
 
 use crate::storage::{
-    get_position, get_total_borrowed, get_total_deposited, is_initialized, set_admin,
-    set_initialized, set_position, set_total_borrowed, set_total_deposited,
+    get_interest_indices, get_interest_rate_config, get_position, get_total_borrowed,
+    get_total_deposited, is_initialized, set_admin, set_initialized, set_interest_indices,
+    set_interest_rate_config, set_position, set_total_borrowed, set_total_deposited,
 };
-use crate::types::{Error, PoolStats, UserPosition};
+use crate::types::{Error, InterestIndices, InterestRateConfig, PoolStats, UserPosition};
 
 /// Minimum collateralisation ratio numerator (150 %).
 const COLLATERAL_RATIO_NUM: i128 = 150;
@@ -40,6 +41,12 @@ const LIQUIDATION_BONUS_NUM: i128 = 110;
 const LIQUIDATION_BONUS_DEN: i128 = 100;
 /// Credit score increment per repayment.
 const CREDIT_SCORE_INCREMENT: i128 = 5;
+/// Fixed-point index scale (1e18).
+const INDEX_SCALE: i128 = 1_000_000_000_000_000_000;
+/// Seconds in a 365-day year.
+const SECONDS_PER_YEAR: u128 = 31_536_000;
+/// Basis-point denominator.
+const BPS_DENOMINATOR: u128 = 10_000;
 
 #[contract]
 pub struct LendingProtocol;
@@ -58,8 +65,68 @@ impl LendingProtocol {
         }
         admin.require_auth();
         set_admin(&env, &admin);
+        set_interest_indices(
+            &env,
+            &InterestIndices {
+                borrow_index: INDEX_SCALE,
+                liquidity_index: INDEX_SCALE,
+                last_accrual_timestamp: env.ledger().timestamp(),
+            },
+        );
         set_initialized(&env);
         Ok(())
+    }
+
+    /// Configure the calibrated two-kink variable-borrow-rate model.
+    pub fn set_interest_rate_model(
+        env: Env,
+        admin: Address,
+        base_rate_bps: u32,
+        optimal_utilization_bps: u32,
+        slope_1_bps: u32,
+        slope_2_bps: u32,
+        max_rate_bps: u32,
+    ) -> Result<(), Error> {
+        ensure_initialized(&env)?;
+        let stored_admin = storage::get_admin(&env);
+        if admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        admin.require_auth();
+        let config = InterestRateConfig {
+            base_rate_bps,
+            optimal_utilization_bps,
+            slope_1_bps,
+            slope_2_bps,
+            max_rate_bps,
+        };
+        validate_interest_rate_config(&config)?;
+        set_interest_rate_config(&env, &config);
+        Ok(())
+    }
+
+    /// Return the current borrow APY in basis points.
+    pub fn get_borrow_rate(env: Env) -> Result<i128, Error> {
+        ensure_initialized(&env)?;
+        let utilization = calculate_utilization_rate(
+            get_total_deposited(&env),
+            get_total_borrowed(&env),
+        );
+        let utilization_bps = utilization.clamp(0, 10_000) as u32;
+        let config = get_interest_rate_config(&env);
+        calculate_two_kink_rate(utilization_bps, &config)
+            .map(|rate| rate as i128)
+    }
+
+    /// Accrue borrow and liquidity interest since the prior update.
+    pub fn accrue_interest(env: Env) -> Result<InterestIndices, Error> {
+        ensure_initialized(&env)?;
+        accrue_pool(&env)
+    }
+
+    /// Return pool-wide compounding indices.
+    pub fn get_interest_indices(env: Env) -> InterestIndices {
+        get_interest_indices(&env)
     }
 
     // ── Deposit ───────────────────────────────────────────────────────────────
@@ -74,6 +141,8 @@ impl LendingProtocol {
         validate_amount(amount)?;
 
         let mut pos = get_position(&env, &user);
+        let indices = accrue_pool(&env)?;
+        refresh_position(&mut pos, indices.borrow_index)?;
         pos.deposited = pos
             .deposited
             .checked_add(amount)
@@ -105,6 +174,8 @@ impl LendingProtocol {
         validate_amount(amount)?;
 
         let mut pos = get_position(&env, &user);
+        let indices = accrue_pool(&env)?;
+        refresh_position(&mut pos, indices.borrow_index)?;
         if pos.deposited < amount {
             return Err(Error::InsufficientBalance);
         }
@@ -146,6 +217,8 @@ impl LendingProtocol {
         validate_amount(amount)?;
 
         let mut pos = get_position(&env, &user);
+        let indices = accrue_pool(&env)?;
+        refresh_position(&mut pos, indices.borrow_index)?;
         let new_borrowed = pos
             .borrowed
             .checked_add(amount)
@@ -183,6 +256,8 @@ impl LendingProtocol {
         validate_amount(amount)?;
 
         let mut pos = get_position(&env, &user);
+        let indices = accrue_pool(&env)?;
+        refresh_position(&mut pos, indices.borrow_index)?;
 
         // Cap repayment at outstanding balance.
         let actual_repay = amount.min(pos.borrowed);
@@ -335,7 +410,12 @@ impl LendingProtocol {
 
     /// Returns the position for `user`.
     pub fn get_user_position(env: Env, user: Address) -> UserPosition {
-        get_position(&env, &user)
+        let mut pos = get_position(&env, &user);
+        let indices = accrue_pool(&env).expect("Interest accrual failed");
+        refresh_position(&mut pos, indices.borrow_index)
+            .expect("Interest index refresh overflow");
+        set_position(&env, &user, &pos);
+        pos
     }
 }
 
@@ -390,6 +470,129 @@ fn calculate_utilization_rate(total_deposited: i128, total_borrowed: i128) -> i1
         .checked_mul(10_000)
         .and_then(|val| val.checked_div(total_deposited))
         .unwrap_or(0)
+}
+
+fn validate_interest_rate_config(config: &InterestRateConfig) -> Result<(), Error> {
+        if config.optimal_utilization_bps == 0
+            || config.optimal_utilization_bps >= 10_000
+            || config.max_rate_bps > 10_000
+            || config.base_rate_bps > config.max_rate_bps
+            || config.slope_1_bps > config.max_rate_bps
+            || config.slope_2_bps == 0
+        {
+            return Err(Error::InvalidInterestConfig);
+        }
+        Ok(())
+}
+
+fn calculate_two_kink_rate(
+        utilization_bps: u32,
+        config: &InterestRateConfig,
+    ) -> Result<u32, Error> {
+        if utilization_bps > 10_000 {
+            return Err(Error::InvalidInterestConfig);
+        }
+        let rate = if utilization_bps <= config.optimal_utilization_bps {
+            (config.base_rate_bps as u128)
+                .checked_add(
+                    (utilization_bps as u128)
+                        .checked_mul(config.slope_1_bps as u128)
+                        .ok_or(Error::Overflow)?
+                        .checked_div(BPS_DENOMINATOR)
+                        .ok_or(Error::Overflow)?,
+                )
+                .ok_or(Error::Overflow)?
+        } else {
+            let remaining = 10_000u32
+                .checked_sub(config.optimal_utilization_bps)
+                .ok_or(Error::InvalidInterestConfig)?;
+            let excess = utilization_bps
+                .checked_sub(config.optimal_utilization_bps)
+                .ok_or(Error::InvalidInterestConfig)?;
+            (config.base_rate_bps as u128)
+                .checked_add(config.slope_1_bps as u128)
+                .and_then(|v| {
+                    v.checked_add(
+                        (excess as u128)
+                            .checked_mul(config.slope_2_bps as u128)?
+                            .checked_div(remaining as u128)?,
+                    )
+                })
+                .ok_or(Error::Overflow)?
+        };
+        Ok(rate.min(config.max_rate_bps as u128) as u32)
+}
+
+fn calculate_compounded_index(
+        index: i128,
+        rate_bps: u32,
+        utilization_bps: u32,
+        elapsed_seconds: u64,
+    ) -> Result<i128, Error> {
+        if index <= 0 || elapsed_seconds == 0 {
+            return Ok(index);
+        }
+        let increment = (index as u128)
+            .checked_mul(rate_bps as u128)
+            .and_then(|v| v.checked_mul(utilization_bps as u128))
+            .and_then(|v| v.checked_mul(elapsed_seconds as u128))
+            .and_then(|v| v.checked_div(BPS_DENOMINATOR))
+            .and_then(|v| v.checked_div(BPS_DENOMINATOR))
+            .and_then(|v| v.checked_div(SECONDS_PER_YEAR))
+            .ok_or(Error::Overflow)?;
+        let result = (index as u128)
+            .checked_add(increment)
+            .ok_or(Error::Overflow)?;
+        i128::try_from(result).map_err(|_| Error::Overflow)
+}
+
+fn accrue_pool(env: &Env) -> Result<InterestIndices, Error> {
+        let now = env.ledger().timestamp();
+        let mut indices = get_interest_indices(env);
+        if now <= indices.last_accrual_timestamp {
+            return Ok(indices);
+        }
+        let elapsed = now - indices.last_accrual_timestamp;
+        let utilization = calculate_utilization_rate(
+            get_total_deposited(env),
+            get_total_borrowed(env),
+        );
+        let utilization_bps = utilization.clamp(0, 10_000) as u32;
+        let config = get_interest_rate_config(env);
+        let rate = calculate_two_kink_rate(utilization_bps, &config)?;
+        let old_borrow_index = indices.borrow_index;
+        indices.borrow_index =
+            calculate_compounded_index(old_borrow_index, rate, 10_000, elapsed)?;
+        indices.liquidity_index = calculate_compounded_index(
+            indices.liquidity_index,
+            rate,
+            utilization_bps,
+            elapsed,
+        )?;
+        let new_total_borrowed = (get_total_borrowed(env) as u128)
+            .checked_mul(indices.borrow_index as u128)
+            .and_then(|v| v.checked_div(old_borrow_index as u128))
+            .ok_or(Error::Overflow)?;
+        let new_total_borrowed =
+            i128::try_from(new_total_borrowed).map_err(|_| Error::Overflow)?;
+        set_total_borrowed(env, new_total_borrowed);
+        indices.last_accrual_timestamp = now;
+        set_interest_indices(env, &indices);
+        Ok(indices)
+}
+
+fn refresh_position(pos: &mut UserPosition, current_borrow_index: i128) -> Result<(), Error> {
+        if pos.borrow_index <= 0 || pos.borrow_index == current_borrow_index {
+            pos.borrow_index = current_borrow_index;
+            return Ok(());
+        }
+        pos.borrowed = pos
+            .borrowed
+            .checked_mul(current_borrow_index)
+            .and_then(|v| v.checked_div(pos.borrow_index))
+            .ok_or(Error::Overflow)?;
+        pos.borrow_index = current_borrow_index;
+        Ok(())
 }
 
 #[cfg(test)]

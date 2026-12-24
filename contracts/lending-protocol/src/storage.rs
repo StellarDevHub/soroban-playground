@@ -1,7 +1,7 @@
 // Copyright (c) 2026 StellarDevTools
 // SPDX-License-Identifier: MIT
 
-use crate::types::UserPosition;
+use crate::types::{InterestIndices, InterestRateConfig, UserPosition};
 use soroban_sdk::{contracttype, Address, Env};
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
@@ -14,6 +14,8 @@ pub enum DataKey {
     Position(Address),
     TotalDeposited,
     TotalBorrowed,
+    InterestRateConfig,
+    InterestIndices,
 }
 
 // ── Initialization ────────────────────────────────────────────────────────────
@@ -48,6 +50,7 @@ pub fn get_position(env: &Env, user: &Address) -> UserPosition {
             borrowed: 0,
             last_updated: env.ledger().timestamp(),
             credit_score: 0,
+            borrow_index: 1_000_000_000_000_000_000,
         })
 }
 
@@ -83,4 +86,38 @@ pub fn set_total_borrowed(env: &Env, amount: i128) {
     env.storage()
         .instance()
         .set(&DataKey::TotalBorrowed, &amount);
+}
+
+pub fn get_interest_rate_config(env: &Env) -> InterestRateConfig {
+    env.storage().instance().get(&DataKey::InterestRateConfig).unwrap_or(
+        InterestRateConfig {
+            base_rate_bps: 0,
+            optimal_utilization_bps: 8_000,
+            slope_1_bps: 1_000,
+            slope_2_bps: 4_000,
+            max_rate_bps: 10_000,
+        },
+    )
+}
+
+pub fn set_interest_rate_config(env: &Env, config: &InterestRateConfig) {
+    env.storage()
+        .instance()
+        .set(&DataKey::InterestRateConfig, config);
+}
+
+pub fn get_interest_indices(env: &Env) -> InterestIndices {
+    env.storage().instance().get(&DataKey::InterestIndices).unwrap_or(
+        InterestIndices {
+            borrow_index: 1_000_000_000_000_000_000,
+            liquidity_index: 1_000_000_000_000_000_000,
+            last_accrual_timestamp: env.ledger().timestamp(),
+        },
+    )
+}
+
+pub fn set_interest_indices(env: &Env, indices: &InterestIndices) {
+    env.storage()
+        .instance()
+        .set(&DataKey::InterestIndices, indices);
 }

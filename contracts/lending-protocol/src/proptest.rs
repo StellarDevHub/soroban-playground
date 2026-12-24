@@ -14,9 +14,11 @@ use proptest::prelude::*;
 
 use crate::types::Error;
 use crate::{
-    calculate_liquidation_seizure, calculate_utilization_rate, check_collateral_ratio,
+    calculate_liquidation_seizure, calculate_two_kink_rate, calculate_utilization_rate,
+    check_collateral_ratio,
     COLLATERAL_RATIO_DEN, COLLATERAL_RATIO_NUM, LIQUIDATION_BONUS_DEN, LIQUIDATION_BONUS_NUM,
 };
+use crate::types::InterestRateConfig;
 
 /// Ceiling division for non-negative values.
 ///
@@ -204,5 +206,27 @@ proptest! {
         let a = calculate_utilization_rate(deposited, borrowed);
         let b = calculate_utilization_rate(deposited, borrowed + extra);
         prop_assert!(b >= a);
+    }
+
+    /// Two-kink rates are monotonic from 0% through 100% utilization.
+    #[test]
+    fn two_kink_rate_is_monotonic_and_capped(
+        u1 in 0u32..10_001u32,
+        u2 in 0u32..10_001u32,
+    ) {
+        let config = InterestRateConfig {
+            base_rate_bps: 200,
+            optimal_utilization_bps: 8_000,
+            slope_1_bps: 1_000,
+            slope_2_bps: 4_000,
+            max_rate_bps: 10_000,
+        };
+        let r1 = calculate_two_kink_rate(u1, &config).unwrap();
+        let r2 = calculate_two_kink_rate(u2, &config).unwrap();
+        prop_assert!(r1 <= 10_000);
+        prop_assert!(r2 <= 10_000);
+        if u2 >= u1 {
+            prop_assert!(r2 >= r1);
+        }
     }
 }
