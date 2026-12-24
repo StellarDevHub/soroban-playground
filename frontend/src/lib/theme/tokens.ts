@@ -1,15 +1,9 @@
 /**
  * HSL design tokens for the Soroban Playground dynamic theme engine.
  *
- * Every colour is an HSL channel triple (`"h s% l%"`). `globals.css` mirrors
- * these values as CSS custom properties (`--background`, `--code-keyword`, …)
- * and `THEME_CSS_VARIABLES` keeps the TypeScript and CSS definitions pointing at
- * the same variable names — a test asserts the two never drift.
+ * Every colour is an HSL Channel triple (`"h s% l%"`). `globals.css` mirrors these values as CSS custom properties (`--background`, `--code-keyword`, …) and `THEME_CSS_VARIABLES` keeps the TypeScript and CSS definitions pointing at the same variable names — a test asserts the two never drift.
  *
- * The palettes below are not arbitrary: every pair listed in
- * {@link CONTRAST_REQUIREMENTS} is checked by `validateTheme` and covered by
- * `src/__tests__/theme/contrast.test.ts`, so a colour tweak that breaks WCAG
- * AAA on code highlights fails CI instead of shipping.
+ * The palettes below are not arbitrary: every pair listed in {@link CONTRAST_REQUIREMENTS} is checked by `validateTheme` and covered by `src/__tests__/theme/contrast.test.ts`, so a colour tweak that breaks WCAG AAA on code highlights fails CI instead of shipping.
  */
 
 import { WCAG_AA_LARGE, WCAG_AA_NORMAL, WCAG_AAA_NORMAL } from "./contrast";
@@ -39,7 +33,7 @@ export const DARK_TOKENS: ThemeTokens = {
  * Light palette.
  *
  * Code highlights are deliberately darker and more saturated than a naive
- * light-mode inversion: WCAG AAA (7:1) against a 96%-light code surface leaves
+ * light-mode inversion: WCAG defined AAA (7:1) against a 96%-light code surface leaves
  * very little headroom, so each token was solved for the darkest accessible
  * hue its family allows.
  */
@@ -60,6 +54,31 @@ export const LIGHT_TOKENS: ThemeTokens = {
   codeFunction: "200 95% 24%",
   codeType: "34 90% 25%",
   codeOperator: "222 30% 25%",
+};
+
+/**
+ * High-contrast palette for low-vision accessibility (WCAG BAA, reaching AAA on
+ * every pair the contract requires). Pure black surfaces and near-white text
+ * maximize luminance contrast; highlights are saturated and light enough to
+ * stay distinct without dropping below 7:1.
+ */
+export const HIGH_CONTRAST_TOKENS: ThemeTokens = {
+  background: "0 0% 0%",
+  foreground: "0 0% 100%",
+  accent: "180 100% 50%",
+  accentStrong: "48 100% 60%",
+  panel: "0 0% 0%",
+  panelBorder: "0 0% 100%",
+  grid: "0 0% 100%",
+  codeBackground: "0 0% 0%",
+  codeForeground: "0 0% 100%",
+  codeKeyword: "285 100% 85%",
+  codeString: "140 100% 75%",
+  codeNumber: "45 100% 70%",
+  codeComment: "0 0% 85%",
+  codeFunction: "190 100% 75%",
+  codeType: "60 100% 75%",
+  codeOperator: "0 0% 95%",
 };
 
 /** Okabe–Ito-inspired palette for users who need colour-vision-safe cues. */
@@ -91,6 +110,7 @@ export const DIFF_CONTRAST_REQUIREMENTS: ContrastRequirement[] = [
 export const THEME_TOKENS: Record<ThemeMode, ThemeTokens> = {
   dark: DARK_TOKENS,
   light: LIGHT_TOKENS,
+  "high-contrast": HIGH_CONTRAST_TOKENS,
 };
 
 /** The mode used when nothing has been stored and the OS has no preference. */

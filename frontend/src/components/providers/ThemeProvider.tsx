@@ -18,11 +18,7 @@ import type { ThemePreference } from "@/lib/theme/types";
  *
  * The persisted preference lives in `localStorage` and the OS theme in
  * `matchMedia` — neither exists on the server. Seeding React state from the
- * controller during render would therefore make the client's first render
- * depend on browser storage the server never saw (e.g. a stored `"light"`
- * preference rendering light while the server rendered dark) and trip a
- * hydration mismatch. The provider renders this canonical default until the
- * mount effect adopts the real stored/OS theme.
+ * controller during render would therefore make the client's first render depend on browser storage the server never saw (e.g. a stored `"light"` preference rendering light while the server rendered dark) and trip a hydration mismatch. The provider renders this canonical default until the mount effect adopts the real stored/OS theme.
  */
 export const SSR_THEME_STATE: ThemeState = {
   preference: "system",
@@ -46,8 +42,8 @@ const ThemeContext = React.createContext<ThemeContextValue | null>(null);
  *
  * The controller is created lazily (once per browser session) and the rendered
  * tree is wrapped in context so any component can read or change the theme.
- * The pre-paint theme itself is set by {@link THEME_BOOTSTRAP_SCRIPT} in the
- * root layout — this provider keeps React state in step with it.
+ * The pre-paint theme itself is set by the bootstrap script in the root layout
+ * — this provider keeps React state in step with it.
  */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   // #1369 — never create the controller during render. `createThemeController`
@@ -67,6 +63,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     // `<head>` already set the correct `data-theme` attribute, so this only
     // brings React state in step without touching the DOM twice.
     const created = createThemeController();
+    // Re-assert the resolved theme synchronously in case the bootstrap script
+    // was skipped (e.g. CSP) or storage changed between paint and mount.
+    applyTheme(created.getState().mode);
     setState(created.getState());
     const unsubscribe = created.subscribe(setState);
     setController(created);

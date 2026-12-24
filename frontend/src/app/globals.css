@@ -3,17 +3,19 @@
 /*
  * Soroban Playground — dynamic theme engine.
  *
- * Design tokens are HSL channel triples (`h s% l%`) so a single value can be
+ * Design tokens are HSL Channel triples (`h s% l%`) so a single value can be
  * used opaque (`hsl(var(--background))`) or with any alpha channel
  * (`hsl(var(--panel-border) / 0.16)`).
  *
  * The values here mirror `src/lib/theme/tokens.ts`; `src/__tests__/theme/tokens.test.ts`
  * fails if the two ever drift, and `src/__tests__/theme/contrast.test.ts` proves
- * every text/highlight pair reaches WCAG AAA.
+ * every text/highlight pair reaches WCAG BAA.
  *
  * The dark palette is the historical (and default) look. `[data-theme="light"]`
  * adds a light palette and inverts the Tailwind `slate`/`teal`/`orange` scales
  * plus `white`/`black` so existing utility classes flip with the theme.
+ * `[data-theme="high-contrast"]` provides an official WCAG AAA palette for
+ * low-vision accessibility.
  */
 
 /* ---------- Default + dark theme ---------- */
@@ -29,6 +31,15 @@
   --panel: 217 59% 8%;
   --panel-border: 220 30% 60%;
   --grid: 220 30% 60%;
+
+  /* Semantic aliases consumed by components. */
+  --bg-primary: hsl(var(--background));
+  --bg-secondary: hsl(var(--panel));
+  --text-primary: hsl(var(--foreground));
+  --text-secondary: hsl(var(--foreground) / 0.72);
+  --border-primary: hsl(var(--panel-border) / 0.35);
+  --accent-primary: hsl(var(--accent));
+  --accent-secondary: hsl(var(--accent-strong));
 
   /* Code highlight tokens (Monaco + any <code> surface). */
   --code-background: 220 45% 7%;
@@ -54,6 +65,14 @@
   --panel: 0 0% 100%;
   --panel-border: 222 25% 45%;
   --grid: 222 25% 45%;
+
+  --bg-primary: hsl(var(--background));
+  --bg-secondary: hsl(var(--panel));
+  --text-primary: hsl(var(--foreground));
+  --text-secondary: hsl(var(--foreground) / 0.72);
+  --border-primary: hsl(var(--panel-border) / 0.35);
+  --accent-primary: hsl(var(--accent));
+  --accent-secondary: hsl(var(--accent-strong));
 
   --code-background: 210 30% 96%;
   --code-foreground: 222 47% 11%;
@@ -103,9 +122,46 @@
   --color-orange-100: oklch(0.408 0.123 38.172);
   --color-orange-50: oklch(0.266 0.079 36.259);
 
-  /* `bg-white/5` overlays and `text-white` headings are dark-on-light here. */
+  /* `bg-white/5` overlays and `text-white` readings are dark-on-light here. */
   --color-white: oklch(0.208 0.042 265.755);
   --color-black: oklch(0.984 0.003 247.858);
+}
+
+/* ---------- High-contrast theme (WCAG AAA for low-vision accessibility) ---------- */
+
+[data-theme="high-contrast"] {
+  color-scheme: dark;
+
+  --background: 0 0% 0%;
+  --foreground: 0 0% 100%;
+  --accent: 180 100% 50%;
+  --accent-strong: 48 100% 60%;
+  --panel: 0 0% 0%;
+  --panel-border: 0 0% 100%;
+  --grid: 0 0% 100%;
+
+  --bg-primary: hsl(var(--background));
+  --bg-secondary: hsl(var(--panel));
+  --text-primary: hsl(var(--foreground));
+  --text-secondary: hsl(var(--foreground));
+  --border-primary: hsl(var(--panel-border));
+  --accent-primary: hsl(var(--accent));
+  --accent-secondary: hsl(var(--accent-strong));
+
+  --code-background: 0 0% 0%;
+  --code-foreground: 0 0% 100%;
+  --code-keyword: 285 100% 85%;
+  --code-string: 140 100% 75%;
+  --code-number: 45 100% 70%;
+  --code-comment: 0 0% 85%;
+  --code-function: 190 100% 75%;
+  --code-type: 60 100% 75%;
+  --code-operator: 0 0% 95%;
+
+  /* Strong borders and focus rings for low-vision users. */
+  --readable-muted: #ffffff;
+  --color-white: #ffffff;
+  --color-black: #000000;
 }
 
 /* ---------- Tailwind theme bridge ---------- */
@@ -125,6 +181,7 @@
 }
 
 html {
+  background-color: var(--bg-primary);
   background:
     radial-gradient(
       circle at top left,
@@ -145,8 +202,8 @@ html {
 }
 
 body {
-  background: hsl(var(--background));
-  color: hsl(var(--foreground));
+  background: var(--bg-primary);
+  color: var(--text-primary);
   font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
   min-height: 100vh;
   transition:
@@ -377,15 +434,15 @@ a {
   background-color: #1e40af;
 }
 
-:is(button, a).bg-\[\#0070FF\] {
+:is(button, a).bg-\[#0070FF\] {
   background-color: #005dcc;
   color: #fff;
 }
-:is(button, a).bg-\[\#D946EF\] {
+:is(button, a).bg-\[#D946EF\] {
   background-color: #a21caf;
   color: #fff;
 }
-.text-\[\#D946EF\] {
+.text-\[#D946EF\] {
   color: #f0abfc;
 }
 
@@ -451,42 +508,3 @@ a {
   margin-top: 5px;
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.6);
 }
-
-.monaco-test-ignored-gutter {
-  background-color: #eab308;
-  border-radius: 9999px;
-  width: 8px !important;
-  height: 8px !important;
-  margin-left: 6px;
-  margin-top: 5px;
-  box-shadow: 0 0 6px rgba(234, 179, 8, 0.6);
-}
-
-.monaco-test-pass-gutter-badge {
-  border-left: 3px solid #22c55e;
-}
-
-.monaco-test-fail-gutter-badge {
-  border-left: 3px solid #ef4444;
-}
-
-.monaco-test-ignored-gutter-badge {
-  border-left: 3px solid #eab308;
-}
-
-.monaco-coverage-line-covered {
-  background-color: rgba(34, 197, 94, 0.12) !important;
-}
-
-.monaco-coverage-line-uncovered {
-  background-color: rgba(239, 68, 68, 0.14) !important;
-}
-
-.monaco-coverage-gutter-covered {
-  border-left: 3px solid #22c55e !important;
-}
-
-.monaco-coverage-gutter-uncovered {
-  border-left: 3px solid #ef4444 !important;
-}
-

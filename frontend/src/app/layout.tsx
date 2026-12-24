@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { ScreenReaderAnnouncer } from "@/accessibility/ScreenReaderAnnouncer";
 import { SkipNavigation } from "@/accessibility/SkipNavigation";
+import { themeBootstrapScript } from "@/theme/themeBootstrap";
 import "./globals.css";
 import { GraphQLProvider } from "../components/providers/GraphQLProvider";
 import { WalletProvider } from "../components/providers/WalletProvider";
@@ -42,6 +43,10 @@ export default function RootLayout({
     <html lang="en" className="dark" suppressHydrationWarning>
       <head>
         <ThemeBootstrapScript />
+        <script
+          dangerouslySetInnerHTML={{ __html: themeBootstrapScript }}
+          suppressHydrationWarning
+        />
       </head>
       <body className="min-h-screen bg-background text-foreground antialiased" suppressHydrationWarning>
         <ScreenReaderAnnouncer />
