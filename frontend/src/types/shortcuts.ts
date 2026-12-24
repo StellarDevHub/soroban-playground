@@ -9,7 +9,7 @@ export type KeymapPreset = "vscode" | "vim" | "sublime";
 
 export type ShortcutCategory = "editor" | "navigation" | "build" | "general";
 
-export type ShortcutScope = "global" | "editor";
+export type ShortcutScope = "global" | "vim" | "editor" | "modal";
 
 export type PlatformType = "mac" | "windows" | "linux";
 

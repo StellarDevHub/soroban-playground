@@ -22,7 +22,7 @@ import {
   formatShortcut,
   getPlatformModifier,
   isApplePlatform,
-  matchesShortcut,
+  resolveScopedShortcut,
 } from "@/lib/shortcuts/platform";
 import { PRESET_MAP } from "@/lib/shortcuts/presets";
 import {
@@ -226,26 +226,23 @@ export function useKeyboardShortcuts(
       // Don't capture standard keys when user is typing in form inputs
       const isTyping = isTypingElement(event.target);
 
-      for (const item of shortcuts) {
-        const keyPattern = item.customKey || item.defaultKey;
-        if (!keyPattern) continue;
-
-        // In typing elements, only allow Mod combinations (e.g. Mod+S, Mod+K)
-        // Prevent single character shortcuts like '/' or '?' from hijacking input typing
-        if (isTyping && !keyPattern.toLowerCase().includes("mod") && !event.ctrlKey && !event.metaKey) {
-          continue;
-        }
-
-        if (matchesShortcut(event, keyPattern, isMac)) {
-          const handler =
-            actionHandlersRef.current.get(item.id) ||
-            (item.actionId ? actionHandlersRef.current.get(item.actionId) : undefined);
-
-          if (handler) {
-            event.preventDefault();
-            handler(event);
-            return;
-          }
+      const eligible = isTyping
+        ? shortcuts.filter((item) => {
+            const key = (item.customKey || item.defaultKey).toLowerCase();
+            return key.includes("mod") || event.ctrlKey || event.metaKey;
+          })
+        : shortcuts;
+      const item = resolveScopedShortcut(event, eligible, {
+        editorFocused: isTyping,
+        vimMode: vimModeEnabled,
+        composing: event.isComposing,
+      }, isMac);
+      if (item) {
+        const handler = actionHandlersRef.current.get(item.id) ||
+          (item.actionId ? actionHandlersRef.current.get(item.actionId) : undefined);
+        if (handler) {
+          event.preventDefault();
+          handler(event);
         }
       }
     };

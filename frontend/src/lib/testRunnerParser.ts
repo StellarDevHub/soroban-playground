@@ -299,7 +299,6 @@ export function parseCargoTestStream(
   const testMap = new Map<string, TestCase>();
   const testLocations = sourceCode ? extractTestLocationsFromRustCode(sourceCode) : new Map<string, number>();
 
-  let isJsonStream = false;
   let totalExecTimeFromSuite = 0;
 
   // Track raw terminal stdout sections for standard cargo test output
@@ -318,7 +317,6 @@ export function parseCargoTestStream(
         const event = JSON.parse(trimmed);
 
         if (event.type === "test") {
-          isJsonStream = true;
           const fullName: string = event.name || "unknown_test";
           const parts = fullName.split("::");
           const name = parts[parts.length - 1];
@@ -374,7 +372,6 @@ export function parseCargoTestStream(
           testMap.set(fullName, testCase);
           continue;
         } else if (event.type === "suite") {
-          isJsonStream = true;
           if (typeof event.exec_time === "number") {
             totalExecTimeFromSuite = Math.round(event.exec_time * 1000 * 100) / 100;
           }
@@ -386,7 +383,7 @@ export function parseCargoTestStream(
     }
 
     // Plain text / standard cargo test output parsing
-    if (!isJsonStream) {
+    {
       // 1. Section: failures stdout
       if (trimmed === "failures:") {
         inFailuresSection = true;
@@ -458,7 +455,7 @@ export function parseCargoTestStream(
   }
 
   // Attach failure stdouts from plain-text parsing
-  if (!isJsonStream && failureOutputs.size > 0) {
+  if (failureOutputs.size > 0) {
     for (const [fullName, outputLines] of failureOutputs.entries()) {
       const fullStdout = outputLines.join("\n");
       const panic = parsePanicDetails(fullStdout);
@@ -545,6 +542,23 @@ export function parseCargoTestStream(
     hasFailures: totalFailed > 0,
     timestamp: new Date().toISOString(),
   };
+}
+
+/** Parse chunks as they arrive; line buffering keeps partial JSON/stdout records intact. */
+export function parseCargoTestStreamIncremental(
+  chunks: readonly string[],
+  sourceCode?: string,
+): TestRunResult {
+  let carry = "";
+  const lines: string[] = [];
+  for (const chunk of chunks) {
+    carry += chunk;
+    const parts = carry.split(/\r?\n/);
+    carry = parts.pop() ?? "";
+    lines.push(...parts);
+  }
+  if (carry.trim()) lines.push(carry);
+  return parseCargoTestStream(lines, sourceCode);
 }
 
 /**

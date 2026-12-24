@@ -12,11 +12,11 @@ import {
 } from "lucide-react";
 import {
   SOROBAN_MEMORY_CEILING_BYTES,
-  buildMemorySegments,
+  buildPagedMemorySegments,
   estimateLinearMemoryBytes,
   formatMemoryBytes,
   getMemoryPressure,
-  type MemorySegment,
+  type PagedMemorySegment,
 } from "@/utils/wasmMemoryHeatmap";
 import type { WasmMemoryProfile } from "@/utils/wasmInspector";
 
@@ -46,7 +46,7 @@ function clampByte(value: number): number {
  */
 function paintHeatmap(
   image: ImageData,
-  segments: readonly MemorySegment[],
+  segments: readonly PagedMemorySegment[],
   tick: number,
 ): void {
   const { data, width, height } = image;
@@ -88,7 +88,7 @@ function paintHeatmap(
 function MemoryHeatmapCanvas({
   segments,
 }: {
-  segments: readonly MemorySegment[];
+  segments: readonly PagedMemorySegment[];
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const buffersRef = useRef<HeatmapBuffers | null>(null);
@@ -202,7 +202,7 @@ export default function WasmMemoryProfiler({
   >("sections");
 
   const segments = useMemo(
-    () => (profile ? buildMemorySegments(profile) : []),
+    () => (profile ? buildPagedMemorySegments(profile) : []),
     [profile],
   );
   const estimatedBytes = useMemo(
@@ -459,7 +459,7 @@ export default function WasmMemoryProfiler({
                   />
                   {segment.label}
                 </span>
-                <span className="text-slate-400">{segment.percentage}%</span>
+                <span className="text-slate-400">{segment.pages}p · {segment.percentage}%</span>
               </div>
             ))}
           </div>

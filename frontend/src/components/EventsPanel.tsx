@@ -16,6 +16,7 @@
  *   />
  */
 
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Activity, Trash2 } from "lucide-react";
 import { useEventStream } from "@/hooks/useEventStream";
@@ -158,6 +159,9 @@ export function EventsPanel({
   // Auto-scroll to bottom on new events.
   const listRef = useRef<HTMLDivElement | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [missedCount, setMissedCount] = useState(0);
+  const anchorIndexRef = useRef(0);
+  const previousLengthRef = useRef(filteredEvents.length);
   const [visibleEvents, setVisibleEvents] = useState(capped);
   const [missedCount, setMissedCount] = useState(0);
   const anchorRef = useRef<{ id: string; offset: number } | null>(null);
@@ -170,6 +174,37 @@ export function EventsPanel({
       setVisibleEvents(capped);
       frameRef.current = null;
     });
+  }, [autoScroll, filteredEvents.length]);
+
+  useEffect(() => {
+    const delta = filteredEvents.length - previousLengthRef.current;
+    if (delta > 0 && !autoScroll) setMissedCount((count) => count + delta);
+    if (autoScroll) setMissedCount(0);
+    if (!autoScroll && filteredEvents.length > 0) {
+      listRef.current?.scrollToRow({ index: Math.min(anchorIndexRef.current, filteredEvents.length - 1), align: "start" });
+    }
+    previousLengthRef.current = filteredEvents.length;
+  }, [autoScroll, filteredEvents.length]);
+
+  const handleRowsRendered = useCallback(
+    ({ startIndex, stopIndex }: { startIndex: number; stopIndex: number }) => {
+      anchorIndexRef.current = startIndex;
+      setAutoScroll(stopIndex >= filteredEvents.length - 1);
+    },
+    [filteredEvents.length],
+  );
+
+  const eventRowProps = useMemo(
+    () => ({
+      events: filteredEvents,
+      expandedEventId,
+      onToggle: (eventId: string) =>
+        setExpandedEventId((current) =>
+          current === eventId ? null : eventId,
+        ),
+    }),
+    [expandedEventId, filteredEvents],
+  );
     return () => { if (frameRef.current !== null) cancelAnimationFrame(frameRef.current); };
   }, [capped, autoScroll, visibleEvents.length]);
 
@@ -240,6 +275,34 @@ export function EventsPanel({
               : "No events yet. Waiting for on-chain activity."}
           </p>
         ) : (
+          <div className="h-[360px] min-h-[200px]" onWheel={() => setAutoScroll(false)}>
+            {status === "fallback" && (
+              <div className="px-4 py-1.5 text-[10px] text-center text-blue-300 bg-blue-500/10 border-b border-white/5">
+                WebSocket disconnected. Falling back to REST polling.
+              </div>
+            )}
+            {!autoScroll && missedCount > 0 && (
+              <button
+                type="button"
+                className="absolute z-10 right-6 mt-2 rounded bg-cyan-600 px-2 py-1 text-[11px] text-white shadow"
+                onClick={() => { setAutoScroll(true); setMissedCount(0); listRef.current?.scrollToRow({ index: filteredEvents.length - 1, align: "end" }); }}
+                aria-label={`Jump to live events, ${missedCount} new events`}
+              >
+                Jump to live · {missedCount} new
+              </button>
+            )}
+            <List
+              listRef={listRef}
+              onRowsRendered={handleRowsRendered}
+              defaultHeight={360}
+              overscanCount={5}
+              rowComponent={EventRow}
+              rowCount={filteredEvents.length}
+              rowHeight={rowHeight}
+              rowProps={eventRowProps}
+              style={{ height: 360 }}
+            />
+          </div>
           visibleEvents.map((event) => <div key={event.id} data-event-id={event.id}><EventRow event={event} /></div>)
         )}
       </div>
