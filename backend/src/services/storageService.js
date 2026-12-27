@@ -22,7 +22,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
@@ -223,6 +223,295 @@ async function uploadBuffer(buffer, key, metadata = {}) {
   return s3Client.send(command);
 }
 
+/** Maximum size of a streamed upload (25 MB). */
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+/** Default multipart part size while streaming to S3/R2. */
+export const STREAM_PART_SIZE = 8 * 1024 * 1024;
+
+/** Raised when a streaming upload crosses the configured byte limit. */
+export class UploadSizeLimitError extends Error {
+  constructor(maxBytes = MAX_UPLOAD_BYTES) {
+    super(
+      `Upload exceeds the ${Math.round(maxBytes / (1024 * 1024))}MB maximum size limit (${maxBytes} bytes)`
+    );
+    this.name = 'UploadSizeLimitError';
+    this.code = 'UPLOAD_SIZE_LIMIT_EXCEEDED';
+    this.statusCode = 413;
+    this.maxBytes = maxBytes;
+  }
+}
+
+/** Raised when the completed upload's checksum does not match its ETag. */
+export class UploadChecksumError extends Error {
+  constructor(
+    message = 'Uploaded object checksum does not match the expected checksum/ETag'
+  ) {
+    super(message);
+    this.name = 'UploadChecksumError';
+    this.code = 'CHECKSUM_MISMATCH';
+    this.statusCode = 400;
+  }
+}
+
+function normalizeExpectedChecksum(expectedChecksum) {
+  return String(expectedChecksum)
+    .trim()
+    .replace(/^sha256:/i, '')
+    .replace(/^md5:/i, '')
+    .replace(/^"|"$/g, '')
+    .toLowerCase();
+}
+
+function matchesExpectedChecksum(
+  expectedChecksum,
+  md5Hex,
+  sha256Hex,
+  sha256Base64
+) {
+  const expected = normalizeExpectedChecksum(expectedChecksum);
+  return (
+    expected === md5Hex.toLowerCase() ||
+    expected === sha256Hex.toLowerCase() ||
+    expected === sha256Base64.toLowerCase()
+  );
+}
+
+async function deleteUploadedObject(client, bucket, key) {
+  try {
+    await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+  } catch {
+    // Best effort: surface the checksum failure even if cleanup fails.
+  }
+}
+
+/**
+ * Stream an upload directly to S3/R2 through `@aws-sdk/lib-storage`'s
+ * `Upload` without ever buffering the full object in memory.
+ *
+ * While bytes flow through, the helper counts them against `maxBytes`
+ * (25 MB by default), computes MD5/SHA-256, and tracks multipart ETags at
+ * the configured `partSize` boundaries. After completion the object's ETag
+ * is validated; on mismatch the object is deleted and an
+ * `UploadChecksumError` is thrown. Exceeding the byte cap aborts the upload
+ * and throws `UploadSizeLimitError`.
+ *
+ * @param {Readable|AsyncIterable|Buffer|string} input - Source stream
+ * @param {string} key - Storage key
+ * @param {object} metadata - Optional object metadata
+ * @param {object} options - Optional overrides (client, bucket, maxBytes, partSize, expectedChecksum, contentType)
+ * @returns {Promise<object>} Upload result with checksums and verification status
+ */
+export async function uploadStream(input, key, metadata = {}, options = {}) {
+  if (!key) throw new Error('A storage key is required for streaming uploads');
+
+  const client = options.client || s3Client;
+  const bucket = options.bucket || STORAGE_CONFIG.bucket;
+  const maxBytes =
+    Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : MAX_UPLOAD_BYTES;
+  const partSize =
+    Number.isFinite(options.partSize) && options.partSize > 0
+      ? options.partSize
+      : STREAM_PART_SIZE;
+  const expectedChecksum =
+    options.expectedChecksum ??
+    options.checksum ??
+    metadata.expectedChecksum ??
+    metadata.checksum ??
+    null;
+
+  let source;
+  if (
+    typeof input === 'string' ||
+    Buffer.isBuffer(input) ||
+    input instanceof Uint8Array
+  ) {
+    source = Readable.from([
+      Buffer.isBuffer(input) ? input : Buffer.from(input),
+    ]);
+  } else if (input instanceof Readable) {
+    source = input;
+  } else if (input && typeof input[Symbol.asyncIterator] === 'function') {
+    source = Readable.from(input);
+  } else {
+    throw new TypeError(
+      'uploadStream requires a readable stream, async iterable, Buffer, or string'
+    );
+  }
+
+  const md5 = crypto.createHash('md5');
+  const sha256 = crypto.createHash('sha256');
+  let currentPart = crypto.createHash('md5');
+  let currentPartBytes = 0;
+  const partDigests = [];
+  let totalBytes = 0;
+  let limitError = null;
+  let checksumVerified = false;
+
+  const meter = new Transform({
+    transform(chunk, encoding, callback) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buffer.length;
+      if (totalBytes > maxBytes) {
+        limitError = new UploadSizeLimitError(maxBytes);
+        if (typeof source.destroy === 'function') source.destroy();
+        callback(limitError);
+        return;
+      }
+
+      md5.update(buffer);
+      sha256.update(buffer);
+
+      let offset = 0;
+      while (offset < buffer.length) {
+        const remaining = partSize - currentPartBytes;
+        const end = Math.min(offset + remaining, buffer.length);
+        currentPart.update(buffer.subarray(offset, end));
+        currentPartBytes += end - offset;
+        offset = end;
+        if (currentPartBytes === partSize) {
+          partDigests.push(currentPart.digest());
+          currentPart = crypto.createHash('md5');
+          currentPartBytes = 0;
+        }
+      }
+
+      callback(null, buffer);
+    },
+  });
+
+  source.on('error', (error) => {
+    if (!meter.destroyed) meter.destroy(error);
+  });
+  source.pipe(meter);
+
+  const params = {
+    Bucket: bucket,
+    Key: key,
+    Body: meter,
+    ContentType:
+      options.contentType || metadata.contentType || getContentType(key),
+    Metadata: {
+      ...metadata,
+      uploadedAt: metadata.uploadedAt || new Date().toISOString(),
+    },
+  };
+
+  const upload = new Upload({
+    client,
+    params,
+    queueSize: options.queueSize || 4,
+    partSize,
+    leavePartsOnError: false,
+  });
+
+  let result;
+  try {
+    result = await upload.done();
+  } catch (error) {
+    if (typeof source.destroy === 'function' && !source.destroyed)
+      source.destroy();
+    if (typeof meter.destroy === 'function' && !meter.destroyed)
+      meter.destroy();
+    if (limitError) {
+      try {
+        if (typeof upload.abort === 'function') await upload.abort();
+      } catch {
+        // Ignore abort errors; the limit failure is the actionable error.
+      }
+      throw limitError;
+    }
+    throw error;
+  }
+
+  if (limitError) {
+    try {
+      if (typeof upload.abort === 'function') await upload.abort();
+    } catch {
+      // Ignore abort errors; the limit failure is the actionable error.
+    }
+    await deleteUploadedObject(client, bucket, key);
+    throw limitError;
+  }
+
+  const md5Hex = md5.digest('hex');
+  const sha256Buffer = sha256.digest();
+  const sha256Hex = sha256Buffer.toString('hex');
+  const sha256Base64 = sha256Buffer.toString('base64');
+
+  // Finish the multipart ETag calculation. S3/R2's multipart ETag is
+  // MD5(concat(part MD5 digests)) + "-" + part count.
+  const finalizedParts = [...partDigests];
+  if (currentPartBytes > 0 || finalizedParts.length === 0) {
+    finalizedParts.push(currentPart.digest());
+  }
+  const multipartHash = crypto.createHash('md5');
+  for (const digest of finalizedParts) multipartHash.update(digest);
+  const multipartEtag = `${multipartHash.digest('hex')}-${finalizedParts.length}`;
+
+  const etag = result?.ETag ? String(result.ETag).replace(/^"|"$/g, '') : '';
+  let etagValid = false;
+
+  if (etag) {
+    if (/^[a-f0-9]{32}$/i.test(etag)) {
+      if (etag.toLowerCase() !== md5Hex) {
+        await deleteUploadedObject(client, bucket, key);
+        throw new UploadChecksumError(
+          `Uploaded object MD5 checksum (${md5Hex}) does not match ETag (${etag})`
+        );
+      }
+      etagValid = true;
+    } else if (/^[a-f0-9]{32}-\d+$/i.test(etag)) {
+      if (etag.toLowerCase() !== multipartEtag) {
+        await deleteUploadedObject(client, bucket, key);
+        throw new UploadChecksumError(
+          `Uploaded object multipart checksum (${multipartEtag}) does not match ETag (${etag})`
+        );
+      }
+      etagValid = true;
+    } else if (!expectedChecksum) {
+      await deleteUploadedObject(client, bucket, key);
+      throw new UploadChecksumError(
+        `Unrecognized ETag format for checksum validation: ${etag}`
+      );
+    }
+  }
+
+  if (expectedChecksum) {
+    if (
+      !matchesExpectedChecksum(
+        expectedChecksum,
+        md5Hex,
+        sha256Hex,
+        sha256Base64
+      )
+    ) {
+      await deleteUploadedObject(client, bucket, key);
+      throw new UploadChecksumError(
+        'Uploaded object checksum does not match the expected checksum'
+      );
+    }
+    etagValid = true;
+  }
+
+  checksumVerified = etagValid;
+
+  return {
+    ...result,
+    key,
+    bucket,
+    size: totalBytes,
+    contentHash: sha256Hex,
+    md5: md5Hex,
+    sha256: sha256Hex,
+    sha256Base64,
+    etag,
+    checksumVerified,
+  };
+}
+
 /**
  * Get content type from file extension
  * @param {string} filename
@@ -376,9 +665,7 @@ export async function completeUploadSession({
   const expected = session?.expected_sha256_base64 || null;
 
   if (expected && actualSha256Base64 && expected !== actualSha256Base64) {
-    await s3Client.send(
-      new DeleteObjectCommand({ Bucket: bucket, Key: key })
-    );
+    await s3Client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     await db.run(
       `UPDATE storage_upload_sessions
        SET status = 'checksum_rejected', actual_sha256_base64 = ?
@@ -542,7 +829,10 @@ export async function getStorageLifecycleMetrics() {
   const orphanByteTotal = Number(orphanBytes?.total || 0);
   storageOrphanBytesGauge.set(orphanByteTotal);
 
-  return { orphanBytes: orphanByteTotal, sessionAbandonmentRate: abandonmentRate };
+  return {
+    orphanBytes: orphanByteTotal,
+    sessionAbandonmentRate: abandonmentRate,
+  };
 }
 
 /**
@@ -846,6 +1136,31 @@ export class StorageService {
       size: buffer.length,
       contentHash: computeContentHash(buffer),
     };
+  }
+
+  /**
+   * Stream an object from a readable stream (for example an HTTP multipart
+   * file part) to storage with bounded memory, a streaming byte limit and
+   * ETag checksum verification.
+   * @param {Readable} stream - Source stream
+   * @param {string} key - Storage key
+   * @param {object} metadata - Optional metadata
+   * @param {object} options - Optional upload options
+   * @returns {Promise<object>} Upload result
+   */
+  async uploadStream(stream, key, metadata = {}, options = {}) {
+    return uploadStream(stream, key, metadata, {
+      ...options,
+      bucket: options.bucket || this.bucket,
+      client: options.client || this.client,
+    });
+  }
+
+  /**
+   * Alias for uploadStream.
+   */
+  async putObjectStream(stream, key, metadata = {}, options = {}) {
+    return this.uploadStream(stream, key, metadata, options);
   }
 
   /**

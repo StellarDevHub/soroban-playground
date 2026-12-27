@@ -5,6 +5,8 @@
 // Covers fileService.js batch operations and storage.js route parsing.
 
 import { jest } from '@jest/globals';
+import crypto from 'crypto';
+import { Readable } from 'stream';
 
 // ── Mock database connection ──────────────────────────────────────────────────
 
@@ -17,6 +19,78 @@ const mockDb = {
 jest.mock('../src/database/connection.js', () => ({
   getDatabase: () => mockDb,
 }));
+
+// ── Mock S3/lib-storage for streaming upload tests (#2006) ──────────────────
+
+const mockUploadOptions = [];
+const mockS3Send = jest.fn();
+let mockUploadResult = null;
+let mockUploadError = null;
+let mockUploadBehavior = null;
+let mockConsumeBody = true;
+let mockReceivedBytes = 0;
+let mockUploadAborted = false;
+
+jest.mock('@aws-sdk/client-s3', () => {
+  class FakeCommand {
+    constructor(input) {
+      this.input = input;
+    }
+  }
+  return {
+    S3Client: class {
+      send(...args) {
+        return mockS3Send(...args);
+      }
+    },
+    PutObjectCommand: FakeCommand,
+    GetObjectCommand: FakeCommand,
+    DeleteObjectCommand: FakeCommand,
+    HeadObjectCommand: FakeCommand,
+    ListObjectsV2Command: FakeCommand,
+    CreateMultipartUploadCommand: FakeCommand,
+    UploadPartCommand: FakeCommand,
+    CompleteMultipartUploadCommand: FakeCommand,
+    AbortMultipartUploadCommand: FakeCommand,
+  };
+});
+
+jest.mock('@aws-sdk/lib-storage', () => ({
+  Upload: class {
+    constructor(options) {
+      this.options = options;
+      mockUploadOptions.push(options);
+    }
+    async done() {
+      if (mockConsumeBody) {
+        for await (const chunk of this.options.params.Body) {
+          mockReceivedBytes += chunk.length;
+        }
+      }
+      if (mockUploadBehavior) return mockUploadBehavior(this.options);
+      if (mockUploadError) throw mockUploadError;
+      return mockUploadResult;
+    }
+    async abort() {
+      mockUploadAborted = true;
+    }
+  },
+}));
+
+jest.mock(
+  '@aws-sdk/s3-request-presigner',
+  () => ({ getSignedUrl: jest.fn(async () => 'https://example.test/part') }),
+  { virtual: true }
+);
+
+import {
+  uploadStream,
+  storageService,
+  MAX_UPLOAD_BYTES,
+  UploadSizeLimitError,
+  UploadChecksumError,
+} from '../src/services/storageService.js';
+import { DeleteObjectCommand } from '@aws-sdk/client-s3';
 
 import {
   listFiles,
@@ -333,5 +407,206 @@ describe('storage route — parseLedgerEntries', () => {
   it('parses array values', () => {
     const result = parseLedgerEntries('"key": [1, 2, 3]');
     expect(result.key).toEqual([1, 2, 3]);
+  });
+});
+
+// ── storageService.js streaming multipart upload tests (#2006) ───────────────
+
+describe('storageService streaming uploads (#2006)', () => {
+  const md5Hex = (buffer) =>
+    crypto.createHash('md5').update(buffer).digest('hex');
+  const sha256Hex = (buffer) =>
+    crypto.createHash('sha256').update(buffer).digest('hex');
+  const sha256Base64 = (buffer) =>
+    crypto.createHash('sha256').update(buffer).digest('base64');
+  const payload = Buffer.from('hello world');
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUploadOptions.length = 0;
+    mockUploadResult = { ETag: `"${md5Hex(payload)}"` };
+    mockUploadError = null;
+    mockUploadBehavior = null;
+    mockConsumeBody = true;
+    mockReceivedBytes = 0;
+    mockUploadAborted = false;
+    mockS3Send.mockReset().mockResolvedValue({});
+  });
+
+  it('streams chunks to lib-storage Upload without buffering the full object', async () => {
+    const result = await uploadStream(
+      Readable.from([payload.subarray(0, 5), payload.subarray(5)]),
+      'artifacts/testnet/abc/wasm/contract.wasm',
+      { contractId: 'abc', network: 'testnet' }
+    );
+
+    expect(mockUploadOptions).toHaveLength(1);
+    const { params } = mockUploadOptions[0];
+    expect(params.Body).not.toBeInstanceOf(Buffer);
+    expect(typeof params.Body.pipe).toBe('function');
+    expect(params.Key).toBe('artifacts/testnet/abc/wasm/contract.wasm');
+    expect(params.ContentType).toBe('application/wasm');
+    expect(params.Metadata).toMatchObject({
+      contractId: 'abc',
+      network: 'testnet',
+    });
+    expect(mockReceivedBytes).toBe(payload.length);
+    expect(result).toMatchObject({
+      key: 'artifacts/testnet/abc/wasm/contract.wasm',
+      size: payload.length,
+      md5: md5Hex(payload),
+      sha256: sha256Hex(payload),
+      sha256Base64: sha256Base64(payload),
+      contentHash: sha256Hex(payload),
+      etag: md5Hex(payload),
+      checksumVerified: true,
+    });
+  });
+
+  it('uses StorageService.uploadStream with the service bucket and client', async () => {
+    const client = { send: jest.fn().mockResolvedValue({}) };
+    const service = storageService;
+    await service.uploadStream(
+      Readable.from([payload]),
+      'k',
+      { a: '1' },
+      { client, bucket: 'custom-bucket' }
+    );
+    expect(mockUploadOptions[0].client).toBe(client);
+    expect(mockUploadOptions[0].params.Bucket).toBe('custom-bucket');
+  });
+
+  it('validates a matching single-part MD5 ETag', async () => {
+    const result = await uploadStream(Readable.from([payload]), 'k');
+    expect(result.etag).toBe(md5Hex(payload));
+    expect(result.checksumVerified).toBe(true);
+    expect(mockS3Send).not.toHaveBeenCalled();
+  });
+
+  it('rejects an ETag/checksum mismatch and deletes the uploaded object', async () => {
+    mockUploadResult = { ETag: '"00000000000000000000000000000000"' };
+
+    await expect(
+      uploadStream(Readable.from([payload]), 'bad-key')
+    ).rejects.toBeInstanceOf(UploadChecksumError);
+
+    expect(mockS3Send).toHaveBeenCalledTimes(1);
+    const command = mockS3Send.mock.calls[0][0];
+    expect(command).toBeInstanceOf(DeleteObjectCommand);
+    expect(command.input).toMatchObject({ Key: 'bad-key' });
+  });
+
+  it('validates a SHA-256 expected checksum', async () => {
+    mockUploadResult = {};
+    const result = await uploadStream(
+      Readable.from([payload]),
+      'k',
+      {},
+      {
+        expectedChecksum: `sha256:${sha256Hex(payload)}`,
+      }
+    );
+    expect(result.checksumVerified).toBe(true);
+    expect(mockS3Send).not.toHaveBeenCalled();
+  });
+
+  it('rejects an expected checksum mismatch and deletes the object', async () => {
+    mockUploadResult = {};
+    await expect(
+      uploadStream(
+        Readable.from([payload]),
+        'k',
+        {},
+        { expectedChecksum: 'sha256:deadbeef' }
+      )
+    ).rejects.toMatchObject({ code: 'CHECKSUM_MISMATCH' });
+    expect(mockS3Send).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates multipart ETag against part digests', async () => {
+    const eightBytes = Buffer.from('12345678');
+    const partMd5s = [
+      md5Hex(eightBytes.subarray(0, 4)),
+      md5Hex(eightBytes.subarray(4, 8)),
+    ];
+    const expectedEtag =
+      crypto
+        .createHash('md5')
+        .update(
+          Buffer.concat(partMd5s.map((digest) => Buffer.from(digest, 'hex')))
+        )
+        .digest('hex') + '-2';
+    mockUploadResult = { ETag: `"${expectedEtag}"` };
+
+    const result = await uploadStream(
+      Readable.from([eightBytes]),
+      'k',
+      {},
+      { partSize: 4 }
+    );
+
+    expect(mockUploadOptions[0].partSize).toBe(4);
+    expect(result.etag).toBe(expectedEtag);
+    expect(result.checksumVerified).toBe(true);
+  });
+
+  it('rejects a multipart ETag that does not match the streamed parts', async () => {
+    mockUploadResult = { ETag: `"${'a'.repeat(32)}-2"` };
+    await expect(
+      uploadStream(
+        Readable.from([Buffer.from('12345678')]),
+        'k',
+        {},
+        { partSize: 4 }
+      )
+    ).rejects.toBeInstanceOf(UploadChecksumError);
+    expect(mockS3Send).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces the default 25MB streaming byte cap', async () => {
+    expect(MAX_UPLOAD_BYTES).toBe(25 * 1024 * 1024);
+
+    async function* oversized() {
+      const chunk = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < 26; i += 1) yield chunk;
+    }
+
+    await expect(
+      uploadStream(Readable.from(oversized()), 'too-big')
+    ).rejects.toMatchObject({
+      code: 'UPLOAD_SIZE_LIMIT_EXCEEDED',
+      statusCode: 413,
+    });
+    expect(mockUploadAborted).toBe(true);
+    expect(mockS3Send).not.toHaveBeenCalled();
+  });
+
+  it('allows an upload exactly at the byte cap and rejects one byte over', async () => {
+    mockUploadResult = { ETag: `"${md5Hex(Buffer.from('12345'))}"` };
+    const atLimit = await uploadStream(
+      Readable.from([Buffer.from('12345')]),
+      'ok',
+      {},
+      { maxBytes: 5 }
+    );
+    expect(atLimit.size).toBe(5);
+
+    await expect(
+      uploadStream(
+        Readable.from([Buffer.from('123456')]),
+        'over',
+        {},
+        { maxBytes: 5 }
+      )
+    ).rejects.toBeInstanceOf(UploadSizeLimitError);
+  });
+
+  it('propagates source stream errors', async () => {
+    const source = new Readable({
+      read() {
+        this.destroy(new Error('socket closed'));
+      },
+    });
+    await expect(uploadStream(source, 'k')).rejects.toThrow('socket closed');
   });
 });
